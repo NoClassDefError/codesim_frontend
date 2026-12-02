@@ -1,5 +1,4 @@
-import ELK from 'elkjs/lib/elk.bundled.js';
-import type { ElkExtendedEdge, ElkNode, ElkPort, LayoutOptions } from 'elkjs/lib/elk-api';
+import type { ELK, ElkExtendedEdge, ElkNode, ElkPort, LayoutOptions } from 'elkjs/lib/elk-api';
 import type { PortSide } from './types';
 
 /**
@@ -65,7 +64,18 @@ export interface ElkLayoutRequest {
   anchorId?: string;
 }
 
-const elk = new ELK();
+let elkInstance: Promise<ELK> | undefined;
+
+/** ELK is by far the largest dependency, so it is loaded for the first layout only. */
+function loadElk(): Promise<ELK> {
+  elkInstance ??= import('elkjs/lib/elk.bundled.js')
+    .then((module) => new module.default())
+    .catch((error: unknown) => {
+      elkInstance = undefined; // let the next layout try again
+      throw error;
+    });
+  return elkInstance;
+}
 
 const ELK_SIDE: Record<PortSide, string> = {
   left: 'WEST',
@@ -120,6 +130,9 @@ function portId(connectionId: string, end: 'source' | 'target'): string {
 }
 
 export async function computeElkLayout(request: ElkLayoutRequest): Promise<ElkLayoutResult> {
+  if (request.nodes.length === 0) {
+    return { positions: new Map(), routes: new Map() };
+  }
   const nodeIds = new Set(request.nodes.map((node) => node.id));
   const portsByNode = new Map<string, ElkPort[]>();
   const addPort = (nodeId: string, id: string, side: PortSide) => {
@@ -165,7 +178,7 @@ export async function computeElkLayout(request: ElkLayoutRequest): Promise<ElkLa
     edges,
   };
 
-  const layout = await elk.layout(graph);
+  const layout = await (await loadElk()).layout(graph);
 
   const positions = new Map<string, Point>();
   for (const child of layout.children ?? []) {

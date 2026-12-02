@@ -14,7 +14,9 @@ import {
   type NumericRange,
 } from '../model/chartMath';
 
-const width = 1000;
+// Drawing width until the chart is measured, and the narrowest one drawn.
+const initialWidth = 1000;
+const minimumWidth = 280;
 const height = 224;
 const margin = { left: 84, right: 84, top: 20, bottom: 42 };
 // Time slots per trace; each keeps up to four samples (first/min/max/last).
@@ -148,12 +150,13 @@ function pointsFor(
   signal: SignalDescriptor,
   xRange: NumericRange,
   yRange: NumericRange,
+  width: number,
 ): string {
   const count = Math.min(signal.time.length, signal.values.length);
   if (count === 0) {
     return '';
   }
-  const key = `${count}|${xRange[0]}|${xRange[1]}|${yRange[0]}|${yRange[1]}`;
+  const key = `${width}|${count}|${xRange[0]}|${xRange[1]}|${yRange[0]}|${yRange[1]}`;
   const cached = pointsCache.get(signal.values);
   if (cached && cached.time === signal.time && cached.key === key) {
     return cached.points;
@@ -193,6 +196,18 @@ const PlotPanel = memo(function PlotPanel({
   onRemoveSignal,
   onZoomRange,
 }: PlotPanelProps) {
+  // The chart is drawn 1:1 at the width it is shown, so it fills the space up to the signal pane.
+  const [width, setWidth] = useState(initialWidth);
+  const measureChart = useCallback((svg: SVGSVGElement) => {
+    const observer = new ResizeObserver(([entry]) => {
+      // Zero while the panel is hidden: keep the last width.
+      if (entry.contentRect.width > 0) {
+        setWidth(Math.max(minimumWidth, Math.round(entry.contentRect.width)));
+      }
+    });
+    observer.observe(svg);
+    return () => observer.disconnect();
+  }, []);
   const dragRef = useRef<MarqueeSelection | null>(null);
   const [marquee, setMarquee] = useState<MarqueeSelection | null>(null);
   const allSeries = [...series, ...rightSeries];
@@ -348,6 +363,7 @@ const PlotPanel = memo(function PlotPanel({
         <div className="plot-empty">No matching signal in this snapshot.</div>
       ) : (
         <svg
+          ref={measureChart}
           className="signal-chart"
           viewBox={`0 0 ${width} ${height}`}
           aria-label={`${title}. Drag horizontally across the plot to zoom.`}
@@ -438,7 +454,7 @@ const PlotPanel = memo(function PlotPanel({
           {series.map((item) => (
             <polyline
               key={item.signal.id}
-              points={pointsFor(item.signal, xRange, leftRange)}
+              points={pointsFor(item.signal, xRange, leftRange, width)}
               className={item.signal.id === selectedSignalId ? 'chart-line selected' : 'chart-line'}
               style={{ stroke: item.color }}
               strokeDasharray={item.dashed ? '9 6' : undefined}
@@ -447,7 +463,7 @@ const PlotPanel = memo(function PlotPanel({
           {rightSeries.map((item) => (
             <polyline
               key={item.signal.id}
-              points={pointsFor(item.signal, xRange, rightRange)}
+              points={pointsFor(item.signal, xRange, rightRange, width)}
               className={item.signal.id === selectedSignalId ? 'chart-line selected' : 'chart-line'}
               style={{ stroke: item.color }}
               strokeDasharray={item.dashed ? '9 6' : undefined}

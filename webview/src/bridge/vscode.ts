@@ -12,10 +12,20 @@ interface VsCodeApi {
   setState(state: unknown): void;
 }
 
+/** One streamed signal: its samples at the chunk's shared `time`. */
+export type ChunkSignal = Omit<SignalDescriptor, 'time' | 'values'> & {
+  values: ArrayLike<number>;
+};
+
+/**
+ * Streamed samples of every signal. The host sends one shared `time` and
+ * Float64Arrays (binary, which crosses Remote-SSH far cheaper than JSON).
+ */
 export interface SimulationChunk {
   requestId: number;
   sequence: number;
-  signals: SignalDescriptor[];
+  time: ArrayLike<number>;
+  signals: ChunkSignal[];
 }
 
 declare global {
@@ -32,6 +42,11 @@ export function isInsideVsCode(): boolean {
 
 export function requestSystemSnapshot(): void {
   vscode?.postMessage({ type: 'requestSystemSnapshot' });
+}
+
+/** Ask for the stored results the host held back (see WithheldSignals). */
+export function loadSignals(): void {
+  vscode?.postMessage({ type: 'loadSignals' });
 }
 
 export function requestBackendInfo(): void {
@@ -120,14 +135,32 @@ export function saveLayout(layout: SnapshotLayout): void {
  */
 export type SnapshotReason = 'load' | 'analysis' | 'request';
 
+/** Stored results the host did not send because the remote connection may be slow. */
+export interface WithheldSignals {
+  count: number;
+  /** Estimated download size. */
+  bytes: number;
+}
+
+/**
+ * `signalsRetained`: the host left the signals out because this panel already
+ * holds them (streamed as chunks or unchanged); keep the current ones.
+ */
 export function onSystemSnapshot(
-  listener: (snapshot: SystemSnapshot, reason: SnapshotReason) => void,
+  listener: (
+    snapshot: SystemSnapshot,
+    reason: SnapshotReason,
+    signalsRetained: boolean,
+    withheld: WithheldSignals | undefined,
+  ) => void,
 ): () => void {
   const handler = (event: MessageEvent) => {
     if (event.data?.type === 'systemSnapshot') {
       listener(
         event.data.snapshot as SystemSnapshot,
         (event.data.reason as SnapshotReason | undefined) ?? 'load',
+        event.data.signalsRetained === true,
+        event.data.signalsWithheld as WithheldSignals | undefined,
       );
     }
   };

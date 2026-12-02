@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useEdgesState, useNodesState, type OnNodeDrag } from '@xyflow/react';
-import { onSystemSnapshot, requestSystemSnapshot, saveLayout } from './bridge/vscode';
+import { isInsideVsCode, onSystemSnapshot, requestSystemSnapshot, saveLayout } from './bridge/vscode';
 import { Inspector } from './components/Inspector';
 import { PowerFlowContext } from './components/PowerFlowContext';
 import { SystemTree } from './components/SystemTree';
@@ -18,12 +18,23 @@ import {
 } from './model/flowModel';
 import type { PortSide, Selection, SnapshotLayout, SystemSnapshot } from './model/types';
 
+// In VS Code the canvas starts blank until the host sends a system; the mock
+// system only fills the canvas when the webview runs standalone (dev server).
+const emptySystem: SystemSnapshot = {
+  schemaVersion: 1,
+  system: { id: 'empty', name: 'No system loaded', className: '' },
+  components: [],
+  connections: [],
+  signals: [],
+};
+const initialSystem = isInsideVsCode() ? emptySystem : mockSystem;
+
 export function App() {
-  const [snapshot, setSnapshot] = useState<SystemSnapshot>(mockSystem);
+  const [snapshot, setSnapshot] = useState<SystemSnapshot>(initialSystem);
   // The snapshot the canvas was laid out from. Analysis results arrive as new
   // snapshots of the same topology; re-running the layout for them would
   // rebuild every node and edge and drop unsaved drags and the selection.
-  const [layoutSnapshot, setLayoutSnapshot] = useState<SystemSnapshot>(mockSystem);
+  const [layoutSnapshot, setLayoutSnapshot] = useState<SystemSnapshot>(initialSystem);
   const [nodes, setNodes, onNodesChange] = useNodesState<SystemFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<SystemFlowEdge>([]);
   const [selection, setSelection] = useState<Selection>(null);

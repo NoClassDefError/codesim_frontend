@@ -1,7 +1,11 @@
-import { useMemo } from 'react';
+import { lazy, Suspense, useMemo } from 'react';
 import type { SmallSignalMode, SystemSnapshot } from '../model/types';
 import { PoleZoomStatus, usePlotZoom, ZoomMarquee } from './PoleZoom';
-import { SymbolicModelPanel } from './SymbolicModelPanel';
+
+// Loaded on demand: the equations bring in KaTeX and its fonts.
+const SymbolicModelPanel = lazy(() => (
+  import('./SymbolicModelPanel').then((module) => ({ default: module.SymbolicModelPanel }))
+));
 
 const width = 820;
 const height = 470;
@@ -200,7 +204,11 @@ export function SmallSignalPanel({ snapshot }: { snapshot: SystemSnapshot }) {
             </table>
           </div>
         </section>
-        {result.symbolicModel && <SymbolicModelPanel model={result.symbolicModel} />}
+        {result.symbolicModel && (
+          <Suspense fallback={<p>Loading equations…</p>}>
+            <SymbolicModelPanel model={result.symbolicModel} />
+          </Suspense>
+        )}
       </div>
     </section>
   );

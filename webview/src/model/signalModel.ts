@@ -96,11 +96,20 @@ export function defaultPlots(signals: SignalDescriptor[]): PlotDefinition[] {
   ];
 }
 
-function appendInPlace(target: number[], source: readonly number[]): void {
+function appendInPlace(target: number[], source: ArrayLike<number>): void {
   for (let index = 0; index < source.length; index += 1) {
     target.push(source[index]);
   }
 }
+
+/**
+ * One streamed signal: either a full descriptor (snapshot seed) or chunk
+ * samples whose time is the chunk's shared `time`.
+ */
+export type IncomingSignal = Omit<SignalDescriptor, 'time' | 'values'> & {
+  time?: ArrayLike<number>;
+  values: ArrayLike<number>;
+};
 
 /**
  * Accumulates streamed simulation chunks.
@@ -122,21 +131,29 @@ export class SimulationSignalBuffer {
     this.dirty = false;
   }
 
-  append(incoming: readonly SignalDescriptor[], reset: boolean): void {
+  /**
+   * Add samples. `sharedTime` is the chunk's time axis, used for every signal
+   * that does not carry its own `time`. Stored traces are always plain arrays.
+   */
+  append(
+    incoming: readonly IncomingSignal[],
+    reset: boolean,
+    sharedTime?: ArrayLike<number>,
+  ): void {
     if (reset) {
       this.signals = new Map();
     }
     for (const signal of incoming) {
+      const time = signal.time ?? sharedTime ?? [];
       const existing = this.signals.get(signal.id);
       if (existing) {
-        appendInPlace(existing.time, signal.time);
+        appendInPlace(existing.time, time);
         appendInPlace(existing.values, signal.values);
       } else {
-        this.signals.set(signal.id, {
-          ...signal,
-          time: signal.time.slice(),
-          values: signal.values.slice(),
-        });
+        const created: SignalDescriptor = { ...signal, time: [], values: [] };
+        appendInPlace(created.time, time);
+        appendInPlace(created.values, signal.values);
+        this.signals.set(signal.id, created);
       }
     }
     this.dirty = true;
@@ -144,6 +161,12 @@ export class SimulationSignalBuffer {
 
   get pending(): boolean {
     return this.dirty;
+  }
+
+  /** All signals accumulated so far, whether or not they changed since `take`. */
+  current(): SignalDescriptor[] {
+    this.dirty = false;
+    return Array.from(this.signals.values(), (signal) => ({ ...signal }));
   }
 
   /** Signals accumulated so far, or undefined when nothing changed since the last call. */

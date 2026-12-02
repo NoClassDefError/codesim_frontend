@@ -1,10 +1,11 @@
-import { StrictMode } from 'react';
+import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ReactFlowProvider } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import './styles.css';
-import { App } from './App';
-import { SignalsApp } from './SignalsApp';
+
+// Each panel only downloads its own code.
+const ViewerRoot = lazy(() => import('./ViewerRoot').then((module) => ({ default: module.ViewerRoot })));
+const SignalsApp = lazy(() => import('./SignalsApp').then((module) => ({ default: module.SignalsApp })));
 
 const isSignalsView =
   document.body.dataset.view === 'signals' ||
@@ -12,8 +13,8 @@ const isSignalsView =
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <ReactFlowProvider>
-      {isSignalsView ? <SignalsApp /> : <App />}
-    </ReactFlowProvider>
+    <Suspense fallback={null}>
+      {isSignalsView ? <SignalsApp /> : <ViewerRoot />}
+    </Suspense>
   </StrictMode>,
 );

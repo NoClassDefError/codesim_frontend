@@ -2,12 +2,14 @@ import { useEffect, useMemo, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
   isInsideVsCode,
+  loadSignals,
   onRMSChunk,
   onRMSStarted,
   onSimulationChunk,
   onSimulationStarted,
   onSystemSnapshot,
   requestSystemSnapshot,
+  type WithheldSignals,
 } from './bridge/vscode';
 import { InteractionAnalysisPanel } from './components/InteractionAnalysisPanel';
 import { SmallSignalPanel } from './components/SmallSignalPanel';
@@ -42,6 +44,9 @@ export function SignalsApp() {
   const [snapshot, setSnapshot] = useState<SystemSnapshot>(() => (
     isInsideVsCode() ? { ...mockSystem, signals: [] } : mockSystem
   ));
+  // Stored results waiting for the user's decision to download them.
+  const [withheld, setWithheld] = useState<WithheldSignals>();
+  const [loadingSignals, setLoadingSignals] = useState(false);
   const [activeTab, setActiveTab] = useState<'time' | 'small-signal' | 'interaction'>('time');
 
   useEffect(() => {
@@ -91,22 +96,31 @@ export function SignalsApp() {
       }
     };
 
-    const unsubscribeSnapshot = onSystemSnapshot((next) => {
-      // Seed the buffers so later chunks extend the snapshot when reopening mid-run.
+    const unsubscribeSnapshot = onSystemSnapshot((next, _reason, signalsRetained, nextWithheld) => {
       cancelFlush();
-      buffer.reset(next.signals);
+      setWithheld(nextWithheld);
+      setLoadingSignals(false);
       rmsBuffer.reset(next.rmsSimulation?.streaming ? next.rmsSimulation.signals : []);
+      if (signalsRetained) {
+        // The host left the signals out: this panel already has them (streamed
+        // chunks, or the previous snapshot), so keep the buffered ones.
+        setSnapshot({ ...next, signals: buffer.current() });
+        return;
+      }
+      // Seed the buffers so later chunks extend the snapshot when reopening mid-run.
+      buffer.reset(next.signals);
       setSnapshot(next);
     });
     const unsubscribeStarted = onSimulationStarted(() => {
       cancelFlush();
+      setWithheld(undefined);
       buffer.reset();
       interval = minimumFlushInterval;
       setActiveTab('time');
       setSnapshot((current) => ({ ...current, signals: [] }));
     });
     const unsubscribeChunk = onSimulationChunk((chunk) => {
-      buffer.append(chunk.signals, chunk.sequence === 0);
+      buffer.append(chunk.signals, chunk.sequence === 0, chunk.time);
       scheduleFlush();
     });
     // RMS waveforms stream into the time-domain plots like EMT ones.
@@ -118,7 +132,7 @@ export function SignalsApp() {
       setSnapshot((current) => ({ ...current, rmsSimulation: liveRMSPlaceholder() }));
     });
     const unsubscribeRMSChunk = onRMSChunk((chunk) => {
-      rmsBuffer.append(chunk.signals, chunk.sequence === 0);
+      rmsBuffer.append(chunk.signals, chunk.sequence === 0, chunk.time);
       scheduleFlush();
     });
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -155,6 +169,28 @@ export function SignalsApp() {
           ? snapshot.rmsSimulation
           : undefined}
       />
+      {withheld && (
+        <div className="signals-prompt" role="status">
+          <span>
+            {`Stored results: ${withheld.count} signals, about ${Math.max(1, Math.round(withheld.bytes / 1048576))} MB. `}
+            {loadingSignals ? 'Downloading…' : 'Downloading them over the remote connection may be slow. Load them?'}
+          </span>
+          {!loadingSignals && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoadingSignals(true);
+                  loadSignals();
+                }}
+              >
+                Load
+              </button>
+              <button type="button" onClick={() => setWithheld(undefined)}>Not now</button>
+            </>
+          )}
+        </div>
+      )}
       <section className="results-body">
         <nav className="results-tabs" aria-label="Analysis views">
           <button

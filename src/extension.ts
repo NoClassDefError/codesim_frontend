@@ -3,7 +3,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { LineReader } from './lineReader';
+import { compactChunk } from './compactChunk';
 import { netlistCompletionProvider, netlistLanguageId, netlistTemplate } from './netlist';
+import { isNetworkRemote, SignalTransfer } from './signalTransfer';
 
 const extensionNamespace = 'codesim-frontend';
 const viewerCommandId = `${extensionNamespace}.openViewer`;
@@ -81,6 +84,15 @@ function appendInPlace(target: unknown[], source: unknown): void {
 	for (const value of source) {
 		target.push(value);
 	}
+}
+
+/** Whether a backend descriptor left `field` out (listed in `omittedFields`). */
+function omits(descriptor: unknown, field: string): boolean {
+	if (!descriptor || typeof descriptor !== 'object') {
+		return false;
+	}
+	const omitted = (descriptor as Record<string, unknown>).omittedFields;
+	return Array.isArray(omitted) && omitted.includes(field);
 }
 
 interface Backend {
@@ -205,6 +217,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
 class CodeSimHost {
 	private readonly webviews = new Map<vscode.Webview, WebviewRole>();
+	private readonly signalTransfer = new SignalTransfer();
 	private readonly output: vscode.OutputChannel;
 	private readonly backendStatus: vscode.StatusBarItem;
 	private currentSnapshotUri: vscode.Uri | undefined;
@@ -213,7 +226,7 @@ class CodeSimHost {
 	private parameterOverrides: Record<string, unknown> = {};
 	private backendProcess: ChildProcessWithoutNullStreams | undefined;
 	private backendStart: Promise<void> | undefined;
-	private backendBuffer = '';
+	private readonly backendLines = new LineReader();
 	private backendMessageQueue: Promise<void> = Promise.resolve();
 	private nextRequestId = 1;
 	private activeAction: string | undefined;
@@ -628,6 +641,12 @@ class CodeSimHost {
 				// Answer only the webview that asked: opening the Signals panel
 				// must not re-send (and re-lay out) the snapshot in the viewer.
 				if (this.currentSnapshot) {
+					await this.postSnapshot(this.currentSnapshot, 'request', source);
+				}
+				break;
+			case 'loadSignals':
+				if (this.isSystemSnapshot(this.currentSnapshot)) {
+					this.signalTransfer.approve(this.currentSnapshot as Record<string, unknown>);
 					await this.postSnapshot(this.currentSnapshot, 'request', source);
 				}
 				break;
@@ -1060,6 +1079,7 @@ class CodeSimHost {
 				cwd: backend.cwd, env, windowsHide: true, stdio: 'pipe',
 			});
 			this.backendProcess = process;
+			this.backendLines.reset();
 			process.stdout.setEncoding('utf8');
 			process.stderr.setEncoding('utf8');
 			process.stdout.on('data', (chunk: string) => this.readBackendOutput(chunk));
@@ -1135,10 +1155,7 @@ class CodeSimHost {
 	}
 
 	private readBackendOutput(chunk: string): void {
-		this.backendBuffer += chunk;
-		const lines = this.backendBuffer.split(/\r?\n/);
-		this.backendBuffer = lines.pop() ?? '';
-		for (const line of lines) {
+		for (const line of this.backendLines.push(chunk)) {
 			if (!line.trim()) {
 				continue;
 			}
@@ -1184,12 +1201,29 @@ class CodeSimHost {
 			if (message.type === 'rms.started' && this.isSystemSnapshot(this.currentSnapshot)) {
 				(this.currentSnapshot as Record<string, unknown>).rmsSimulation = liveRMSPlaceholder();
 			}
+			// The RMS+Δ correction finishes after the response of its RMS run; it is only
+			// taken over while no other task runs (a new run ends it in the backend).
+			if (message.type === 'rms.corrected') {
+				if (!this.activeAction && await this.acceptSnapshot(message.descriptor, 'analysis')) {
+					this.logSnapshotSummary(this.currentSnapshot);
+				}
+				return;
+			}
 			if (message.type === 'rms.chunk' && this.isSystemSnapshot(this.currentSnapshot)) {
 				const snapshot = this.currentSnapshot as Record<string, unknown>;
 				const rms = snapshot.rmsSimulation as Record<string, unknown> | undefined;
 				if (rms?.streaming) {
 					this.appendSimulationChunk(rms, message.signals);
 				}
+			}
+			// Chunks go out without waiting for delivery: over Remote-SSH each
+			// webview message crosses the network, and awaiting every one held
+			// back the run's response. postMessage keeps their order.
+			if (message.type.endsWith('.chunk')) {
+				void this.postToWebviews(compactChunk(message), 'signals').catch((error) => {
+					this.log('webview', `chunk not delivered: ${String(error)}`);
+				});
+				return;
 			}
 			// Streaming events only matter to the Signals panel.
 			await this.postToWebviews(
@@ -1267,11 +1301,18 @@ class CodeSimHost {
 			.map(([webview]) => webview.postMessage(message)));
 	}
 
-	/** Send a snapshot; the topology viewer gets it without analysis results. */
+	/**
+	 * Send a snapshot; the topology viewer gets it without analysis results.
+	 *
+	 * With `signalsRetained`, the Signals panel already holds these signals
+	 * (streamed as chunks, or unchanged since the last snapshot), so they are
+	 * left out rather than sent across again.
+	 */
 	private async postSnapshot(
 		snapshot: unknown,
 		reason: SnapshotReason,
 		only?: vscode.Webview,
+		signalsRetained = false,
 	): Promise<void> {
 		let viewerMessage: unknown;
 		await Promise.all(Array.from(this.webviews)
@@ -1285,7 +1326,18 @@ class CodeSimHost {
 					};
 					return webview.postMessage(viewerMessage);
 				}
-				return webview.postMessage({ type: 'systemSnapshot', reason, snapshot });
+				// Over a remote connection the panel asks before large stored results are sent.
+				const prepared = this.signalTransfer.prepare(
+					snapshot as Record<string, unknown>, reason,
+					isNetworkRemote(vscode.env.remoteName), signalsRetained,
+				);
+				return webview.postMessage({
+					type: 'systemSnapshot',
+					reason,
+					snapshot: signalsRetained ? { ...prepared.snapshot, signals: [] } : prepared.snapshot,
+					signalsRetained,
+					signalsWithheld: prepared.withheld,
+				});
 			}));
 	}
 
@@ -1303,14 +1355,19 @@ class CodeSimHost {
 
 	private async acceptSnapshot(value: unknown, reason: SnapshotReason): Promise<boolean> {
 		try {
-			const snapshot = this.restoreOmittedFields(this.unwrapSnapshot(value));
+			const unwrapped = this.unwrapSnapshot(value);
+			// The backend left the signals out because the extension (and so the
+			// Signals panel) already holds them; the panel keeps its copy.
+			const signalsRetained = omits(unwrapped, 'signals')
+				&& this.isSystemSnapshot(this.currentSnapshot);
+			const snapshot = this.restoreOmittedFields(unwrapped);
 			if (!this.isSystemSnapshot(snapshot)) {
 				throw new Error(
 					'The backend response does not contain system, components, connections, and signals.',
 				);
 			}
 			this.currentSnapshot = snapshot;
-			await this.postSnapshot(snapshot, reason);
+			await this.postSnapshot(snapshot, reason, undefined, signalsRetained);
 			return true;
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
@@ -1338,7 +1395,7 @@ class CodeSimHost {
 			this.streamSamples = 0;
 		}
 		const extra = Object.entries(message)
-			.filter(([key]) => key !== 'type' && key !== 'signals')
+			.filter(([key]) => key !== 'type' && key !== 'signals' && key !== 'descriptor')
 			.map(([key, value]) => `${key}=${brief(value, 80)}`)
 			.join(', ');
 		const progress = this.streamChunks
