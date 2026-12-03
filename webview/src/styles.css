@@ -585,7 +585,25 @@ body.panel-resizing { cursor: col-resize; user-select: none; }
 }
 .signal-calculator button:disabled { cursor: default; opacity: .45; }
 .signal-group { padding-bottom: 6px; }
+.signal-search {
+  width: calc(100% - 20px);
+  margin: 0 10px 6px;
+  padding: 4px 6px;
+  border: 1px solid var(--vscode-input-border, #555);
+  border-radius: 2px;
+  color: var(--vscode-input-foreground, #eee);
+  background: var(--vscode-input-background, #3c3c3c);
+  font-size: 11px;
+}
 .signal-group-title {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
   overflow: hidden;
   padding: 8px 12px 4px;
   color: var(--vscode-descriptionForeground, #aaa);
@@ -845,6 +863,36 @@ body.panel-resizing { cursor: col-resize; user-select: none; }
   background: var(--vscode-button-secondaryHoverBackground, #45494e);
 }
 .time-controls button:disabled { cursor: default; opacity: .45; }
+.model-switch { display: flex; align-items: center; margin: 0 4px; }
+.model-switch span { margin-right: 5px; }
+.model-switch button { border-radius: 0; }
+.model-switch button + button { border-left: 0; }
+.model-switch span + button { border-radius: 3px 0 0 3px; }
+.model-switch button:last-child { border-radius: 0 3px 3px 0; }
+.time-controls .model-switch button.active {
+  color: var(--vscode-button-foreground, #fff);
+  background: var(--vscode-button-background, #0e639c);
+}
+.curve-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, #454545));
+  border-radius: 4px;
+  background: var(--vscode-editorWidget-background, #252526);
+  font-size: 11px;
+}
+.curve-actions button {
+  padding: 3px 8px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 3px;
+  color: var(--vscode-button-foreground, #fff);
+  background: var(--vscode-button-background, #0e639c);
+  cursor: pointer;
+  font-size: 11px;
+}
+.curve-actions button:hover { background: var(--vscode-button-hoverBackground, #1177bb); }
 .time-controls input[type="range"] {
   width: clamp(90px, 18vw, 230px);
   accent-color: var(--vscode-focusBorder, #007fd4);

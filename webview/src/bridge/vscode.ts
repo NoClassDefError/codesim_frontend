@@ -1,4 +1,5 @@
 import type {
+  CurveRequest,
   ParameterValue,
   SignalDescriptor,
   SnapshotLayout,
@@ -111,6 +112,25 @@ export function updateSystemParameter(name: string, value: ParameterValue): void
 
 export function openSignalsView(): void {
   vscode?.postMessage({ type: 'openSignalsView' });
+}
+
+/** Show the curves of topology elements in the Signals panel, opening it if needed. */
+export function showCurves(request: CurveRequest): void {
+  if (vscode) {
+    vscode.postMessage({ type: 'showCurves', ...request });
+  } else {
+    console.info('Show curves:', request);
+  }
+}
+
+export function onShowCurves(listener: (request: CurveRequest) => void): () => void {
+  const handler = (event: MessageEvent) => {
+    if (event.data?.type === 'showCurves') {
+      listener({ elements: event.data.elements, mode: event.data.mode });
+    }
+  };
+  window.addEventListener('message', handler);
+  return () => window.removeEventListener('message', handler);
 }
 
 export function openSource(reference?: SourceReference): void {

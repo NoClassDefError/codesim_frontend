@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useEdgesState, useNodesState, type OnNodeDrag } from '@xyflow/react';
-import { isInsideVsCode, onSystemSnapshot, requestSystemSnapshot, saveLayout } from './bridge/vscode';
+import { isInsideVsCode, onSystemSnapshot, requestSystemSnapshot, saveLayout, showCurves } from './bridge/vscode';
 import { Inspector } from './components/Inspector';
 import { PowerFlowContext } from './components/PowerFlowContext';
 import { SystemTree } from './components/SystemTree';
@@ -16,7 +16,8 @@ import {
   type SystemFlowEdge,
   type SystemFlowNode,
 } from './model/flowModel';
-import type { PortSide, Selection, SnapshotLayout, SystemSnapshot } from './model/types';
+import { elementKey } from './model/signalModel';
+import type { CurveElement, PortSide, Selection, SnapshotLayout, SystemSnapshot } from './model/types';
 
 // In VS Code the canvas starts blank until the host sends a system; the mock
 // system only fills the canvas when the webview runs standalone (dev server).
@@ -37,7 +38,9 @@ export function App() {
   const [layoutSnapshot, setLayoutSnapshot] = useState<SystemSnapshot>(initialSystem);
   const [nodes, setNodes, onNodesChange] = useNodesState<SystemFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<SystemFlowEdge>([]);
-  const [selection, setSelection] = useState<Selection>(null);
+  // Selected elements; the inspector shows the first one.
+  const [selected, setSelected] = useState<CurveElement[]>([]);
+  const selection: Selection = selected[0] ?? null;
   const [showPowerFlow, setShowPowerFlow] = useState(true);
   // Side panels: visibility and width (px), remembered per webview in localStorage.
   const [panels, setPanels] = useState<{
@@ -97,13 +100,49 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    setSelection(null);
+    setSelected([]);
     applyLayout(layoutFlow(layoutSnapshot));
   }, [applyLayout, layoutSnapshot]);
 
   useEffect(() => {
     setEdges((currentEdges) => orientFlowEdges(nodes, currentEdges));
   }, [nodes, setEdges]);
+
+  // Elements without a drawn symbol (the ground node) can only be selected in
+  // the tree, so clearing the canvas selection leaves them alone.
+  const selectOnCanvas = useCallback((elements: CurveElement[]) => {
+    setSelected((current) => {
+      if (elements.length > 0) {
+        return elements;
+      }
+      const drawn = new Set([
+        ...nodesRef.current.flatMap((node) => (
+          node.data.selectAs && node.data.role !== 'ground' ? [elementKey(node.data.selectAs)] : [])),
+        ...edgesRef.current.map((edge) => `connection:${edge.id}`),
+      ]);
+      return current.filter((element) => !drawn.has(elementKey(element)));
+    });
+  }, []);
+
+  const selectInTree = (element: Selection, toggle = false) => {
+    let next = element ? [element] : [];
+    if (element && toggle) {
+      const others = selected.filter((item) => elementKey(item) !== elementKey(element));
+      next = others.length === selected.length ? [...selected, element] : others;
+    }
+    setSelected(next);
+    // Mark the same elements on the canvas.
+    const keys = new Set(next.map(elementKey));
+    setNodes((current) => current.map((node) => {
+      const marked = Boolean(node.data.selectAs && node.data.role !== 'ground'
+        && keys.has(elementKey(node.data.selectAs)));
+      return Boolean(node.selected) === marked ? node : { ...node, selected: marked };
+    }));
+    setEdges((current) => current.map((edge) => {
+      const marked = edge.selectable !== false && keys.has(`connection:${edge.id}`);
+      return Boolean(edge.selected) === marked ? edge : { ...edge, selected: marked };
+    }));
+  };
 
   const resetLayout = () => {
     applyLayout(layoutFlow(snapshot, { useSavedLayout: false }));
@@ -214,7 +253,7 @@ export function App() {
       >
         {panels.treeOpen && (
           <>
-            <SystemTree snapshot={snapshot} selection={selection} onSelect={setSelection} />
+            <SystemTree snapshot={snapshot} selected={selected} onSelect={selectInTree} />
             <div
               className="panel-resizer"
               role="separator"
@@ -252,7 +291,10 @@ export function App() {
                 onEdgesChange={onEdgesChange}
                 onNodeDragStart={onNodeDragStart}
                 onNodeDragStop={onNodeDragStop}
-                onSelectionChange={setSelection}
+                onSelectionChange={selectOnCanvas}
+                onPaneClick={() => setSelected([])}
+                selected={selected}
+                onShowCurves={(elements, mode) => showCurves({ elements, mode })}
               />
             </PowerFlowContext.Provider>
           </div>

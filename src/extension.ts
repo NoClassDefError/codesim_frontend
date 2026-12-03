@@ -145,6 +145,8 @@ interface WebviewMessage {
 	correction?: boolean;
 	cutoff_Hz?: number;
 	maxStep_s?: number;
+	elements?: unknown;
+	mode?: unknown;
 }
 
 interface BackendResponse {
@@ -218,6 +220,9 @@ export function activate(context: vscode.ExtensionContext): void {
 class CodeSimHost {
 	private readonly webviews = new Map<vscode.Webview, WebviewRole>();
 	private readonly signalTransfer = new SignalTransfer();
+	/** Signals webviews whose scripts listen, and curve requests waiting for one. */
+	private readonly readySignals = new Set<vscode.Webview>();
+	private pendingCurves: unknown[] = [];
 	private readonly output: vscode.OutputChannel;
 	private readonly backendStatus: vscode.StatusBarItem;
 	private currentSnapshotUri: vscode.Uri | undefined;
@@ -477,7 +482,13 @@ class CodeSimHost {
 
 	registerWebview(webview: vscode.Webview, role: WebviewRole): () => void {
 		this.webviews.set(webview, role);
-		return () => this.webviews.delete(webview);
+		return () => {
+			this.webviews.delete(webview);
+			this.readySignals.delete(webview);
+			if (role === 'signals') {
+				this.pendingCurves = [];
+			}
+		};
 	}
 
 	/**
@@ -643,7 +654,27 @@ class CodeSimHost {
 				if (this.currentSnapshot) {
 					await this.postSnapshot(this.currentSnapshot, 'request', source);
 				}
+				if (source && this.webviews.get(source) === 'signals') {
+					this.readySignals.add(source);
+					const pending = this.pendingCurves;
+					this.pendingCurves = [];
+					for (const request of pending) {
+						await source.postMessage(request);
+					}
+				}
 				break;
+			case 'showCurves': {
+				const request = { type: 'showCurves', elements: message.elements, mode: message.mode };
+				// Keep the focus on the topology, so selecting can go on.
+				SignalsPanel.createOrShow(this.context, this, true);
+				if (this.readySignals.size > 0) {
+					await this.postToWebviews(request, 'signals');
+				} else {
+					// A newly opened panel asks for the snapshot once it listens.
+					this.pendingCurves.push(request);
+				}
+				break;
+			}
 			case 'loadSignals':
 				if (this.isSystemSnapshot(this.currentSnapshot)) {
 					this.signalTransfer.approve(this.currentSnapshot as Record<string, unknown>);
@@ -1588,16 +1619,19 @@ class SignalsPanel {
 		);
 	}
 
-	static createOrShow(context: vscode.ExtensionContext, host: CodeSimHost): void {
+	static createOrShow(context: vscode.ExtensionContext, host: CodeSimHost, preserveFocus = false): void {
 		if (SignalsPanel.current) {
-			SignalsPanel.current.panel.reveal();
+			SignalsPanel.current.panel.reveal(undefined, preserveFocus);
 			return;
 		}
 		const distUri = vscode.Uri.joinPath(context.extensionUri, 'dist');
 		const panel = vscode.window.createWebviewPanel(
 			'CodeSimSignals',
 			'CodeSim Signals',
-			vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One,
+			{
+				viewColumn: vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One,
+				preserveFocus,
+			},
 			{
 				enableScripts: true,
 				retainContextWhenHidden: true,

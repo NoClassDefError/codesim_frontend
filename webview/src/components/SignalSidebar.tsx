@@ -1,7 +1,9 @@
 import { memo, useMemo, useState } from 'react';
+import { elementKey } from '../model/signalModel';
 import type {
   ComponentDescriptor,
   ConnectionDescriptor,
+  CurveElement,
   SignalDescriptor,
   SignalOperation,
 } from '../model/types';
@@ -11,6 +13,8 @@ interface Props {
   components: ComponentDescriptor[];
   connections: ConnectionDescriptor[];
   signals: SignalDescriptor[];
+  /** Elements picked on the topology: listed first and expanded. */
+  focused: CurveElement[];
   selectedSignalId: string;
   assignedSignalIds: Set<string>;
   targetLabel: string;
@@ -24,11 +28,16 @@ interface SignalGroup {
   signals: SignalDescriptor[];
 }
 
+/** Up to this many groups, or search matches, are listed expanded. */
+const maximumOpenGroups = 8;
+const maximumOpenMatches = 200;
+
 export const SignalSidebar = memo(function SignalSidebar({
   systemName,
   components,
   connections,
   signals,
+  focused,
   selectedSignalId,
   assignedSignalIds,
   targetLabel,
@@ -37,6 +46,9 @@ export const SignalSidebar = memo(function SignalSidebar({
 }: Props) {
   const [selectedLeftId, setSelectedLeftId] = useState('');
   const [selectedRightId, setSelectedRightId] = useState('');
+  const [query, setQuery] = useState('');
+  // Groups the user opened or closed; the others follow the defaults below.
+  const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const [operation, setOperation] = useState<SignalOperation>('magnitude');
   const signalIds = useMemo(() => new Set(signals.map((signal) => signal.id)), [signals]);
   const leftId = signalIds.has(selectedLeftId)
@@ -65,6 +77,29 @@ export const SignalSidebar = memo(function SignalSidebar({
     }
     return Array.from(grouped.values());
   }, [components, connections, signals, systemName]);
+  const focusedKeys = useMemo(() => new Set(focused.map(elementKey)), [focused]);
+  const listedGroups = useMemo(() => {
+    const text = query.trim().toLowerCase();
+    const matching = text
+      ? groups
+        .map((group) => (group.label.toLowerCase().includes(text) ? group : {
+          ...group,
+          signals: group.signals.filter((signal) => signal.label.toLowerCase().includes(text)),
+        }))
+        .filter((group) => group.signals.length > 0)
+      : groups;
+    return [
+      ...matching.filter((group) => focusedKeys.has(group.id)),
+      ...matching.filter((group) => !focusedKeys.has(group.id)),
+    ];
+  }, [focusedKeys, groups, query]);
+  const matchCount = listedGroups.reduce((sum, group) => sum + group.signals.length, 0);
+  const openByDefault = query.trim()
+    ? matchCount <= maximumOpenMatches
+    : groups.length <= maximumOpenGroups;
+  const isOpen = (group: SignalGroup) => (
+    toggled[group.id] ?? (openByDefault || focusedKeys.has(group.id))
+  );
   const signalOptions = useMemo(() => signals.map((signal) => (
     <option key={signal.id} value={signal.id}>
       {signal.label}{signal.unit ? ` [${signal.unit}]` : ''}
@@ -116,10 +151,34 @@ export const SignalSidebar = memo(function SignalSidebar({
         </button>
       </section>
       {groups.length === 0 && <div className="empty-note">No simulation signals loaded.</div>}
-      {groups.map((group) => (
+      {groups.length > 0 && (
+        <input
+          type="search"
+          className="signal-search"
+          value={query}
+          placeholder="Search signals or elements"
+          aria-label="Search signals or elements"
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setToggled({});
+          }}
+        />
+      )}
+      {groups.length > 0 && listedGroups.length === 0 && (
+        <div className="empty-note">No matching signals.</div>
+      )}
+      {listedGroups.map((group) => (
         <section className="signal-group" key={group.id}>
-          <div className="signal-group-title">{group.label}</div>
-          {group.signals.map((signal) => (
+          <button
+            type="button"
+            className="signal-group-title"
+            aria-expanded={isOpen(group)}
+            onClick={() => setToggled((current) => ({ ...current, [group.id]: !isOpen(group) }))}
+          >
+            <span>{isOpen(group) ? '▾' : '▸'} {group.label}</span>
+            <small>{group.signals.length}</small>
+          </button>
+          {isOpen(group) && group.signals.map((signal) => (
             <button
               type="button"
               key={signal.id}

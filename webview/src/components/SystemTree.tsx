@@ -1,14 +1,17 @@
-import type { Selection, SystemSnapshot } from '../model/types';
+import { elementKey } from '../model/signalModel';
+import type { CurveElement, Selection, SystemSnapshot } from '../model/types';
 import { kindLabels } from '../model/flowModel';
 import { SystemParameterEditor } from './SystemParameterEditor';
 
 interface Props {
   snapshot: SystemSnapshot;
-  selection: Selection;
-  onSelect: (selection: Selection) => void;
+  selected: CurveElement[];
+  /** `toggle` adds the element to the selection or takes it out (Ctrl/Cmd+click). */
+  onSelect: (selection: Selection, toggle?: boolean) => void;
 }
 
-export function SystemTree({ snapshot, selection, onSelect }: Props) {
+export function SystemTree({ snapshot, selected, onSelect }: Props) {
+  const selectedKeys = new Set(selected.map(elementKey));
   return (
     <aside className="panel tree-panel">
       <div className="panel-title">System</div>
@@ -38,11 +41,13 @@ export function SystemTree({ snapshot, selection, onSelect }: Props) {
             type="button"
             key={component.id}
             className={
-              selection?.kind === 'component' && selection.id === component.id
+              selectedKeys.has(`component:${component.id}`)
                 ? 'tree-item active'
                 : 'tree-item'
             }
-            onClick={() => onSelect({ kind: 'component', id: component.id })}
+            onClick={(event) => onSelect(
+              { kind: 'component', id: component.id }, event.ctrlKey || event.metaKey,
+            )}
           >
             <span>{component.name}</span>
             <small>{kindLabels[component.kind]}</small>
@@ -60,11 +65,13 @@ export function SystemTree({ snapshot, selection, onSelect }: Props) {
             type="button"
             key={connection.id}
             className={
-              selection?.kind === 'connection' && selection.id === connection.id
+              selectedKeys.has(`connection:${connection.id}`)
                 ? 'tree-item active'
                 : 'tree-item'
             }
-            onClick={() => onSelect({ kind: 'connection', id: connection.id })}
+            onClick={(event) => onSelect(
+              { kind: 'connection', id: connection.id }, event.ctrlKey || event.metaKey,
+            )}
           >
             <span>{connection.name}</span>
             <small>{connection.source} → {connection.target}</small>

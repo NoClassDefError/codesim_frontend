@@ -71,7 +71,9 @@ The snapshot remains a persistent artifact; normal frontend/backend communicatio
 - **System Viewer** shows backend power, system selection, Signals, refresh, automatic layout, and save-layout actions, plus the system parameter editor and component inspector.
 - The VS Code status bar shows whether the Python backend is stopped or running; the CodeSim indicator turns green while the backend process is active.
 - **Signals View** contains Simulate, Small signal, and Interaction analysis actions, with tabs for time-domain results, voltage decomposition, small signal, and interaction analysis.
-- Four plots are created by default: bus voltage magnitude, line current, device active/reactive power, and bus voltage angle.
+- The first four figures are voltage, current, power, and angle. Systems with up to 10 buses start with all their curves; larger ones start empty.
+- In the System Viewer, select devices, nodes, or lines (Ctrl+click for several, Shift+drag for an area, or the system tree) and press **Show curves** or **Add curves**; double-click shows one element. Signals that arrive later (a new run, RMS next to EMT) join the shown elements.
+- **Close all** closes every figure; **Both / EMT / RMS** switches which simulation is drawn and listed.
 - Users can add or close plots, select a plot, and assign signals from the right-hand list.
 - Trace colors are distinct within each plot.
 - Calculated signals can derive magnitude, power, or error from two chosen signals.

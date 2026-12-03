@@ -5,6 +5,7 @@ import {
   loadSignals,
   onRMSChunk,
   onRMSStarted,
+  onShowCurves,
   onSimulationChunk,
   onSimulationStarted,
   onSystemSnapshot,
@@ -17,7 +18,7 @@ import { Toolbar } from './components/Toolbar';
 import { WaveformPanel } from './components/WaveformPanel';
 import { mockSystem } from './model/mockSystem';
 import { rmsPlotSignals, SimulationSignalBuffer } from './model/signalModel';
-import type { RMSSimulationDescriptor, SystemSnapshot } from './model/types';
+import type { CurveRequest, RMSSimulationDescriptor, SystemSnapshot } from './model/types';
 
 // Live plots are refreshed at most this often while a simulation streams.
 // The interval grows with the measured render cost (render ≤ ~20 % of the
@@ -48,6 +49,9 @@ export function SignalsApp() {
   const [withheld, setWithheld] = useState<WithheldSignals>();
   const [loadingSignals, setLoadingSignals] = useState(false);
   const [activeTab, setActiveTab] = useState<'time' | 'small-signal' | 'interaction'>('time');
+
+  // Every request from the topology so far; the plots apply the ones they have not seen.
+  const [curveRequests, setCurveRequests] = useState<CurveRequest[]>([]);
 
   useEffect(() => {
     // EMT and RMS runs stream into separate buffers that share one throttle.
@@ -135,6 +139,10 @@ export function SignalsApp() {
       rmsBuffer.append(chunk.signals, chunk.sequence === 0, chunk.time);
       scheduleFlush();
     });
+    const unsubscribeCurves = onShowCurves((request) => {
+      setActiveTab('time');
+      setCurveRequests((current) => [...current, request]);
+    });
     document.addEventListener('visibilitychange', onVisibilityChange);
     requestSystemSnapshot();
     return () => {
@@ -145,6 +153,7 @@ export function SignalsApp() {
       unsubscribeChunk();
       unsubscribeRMSStarted();
       unsubscribeRMSChunk();
+      unsubscribeCurves();
     };
   }, []);
 
@@ -215,13 +224,12 @@ export function SignalsApp() {
             Interaction analysis
           </button>
         </nav>
-        {activeTab === 'time' ? (
-          <WaveformPanel snapshot={timeDomainSnapshot} />
-        ) : activeTab === 'small-signal' ? (
-          <SmallSignalPanel snapshot={snapshot} />
-        ) : (
-          <InteractionAnalysisPanel snapshot={snapshot} />
-        )}
+        {/* Stays mounted: its figures and curves are picked by the user. */}
+        <div style={{ display: activeTab === 'time' ? 'contents' : 'none' }}>
+          <WaveformPanel snapshot={timeDomainSnapshot} curveRequests={curveRequests} />
+        </div>
+        {activeTab === 'small-signal' && <SmallSignalPanel snapshot={snapshot} />}
+        {activeTab === 'interaction' && <InteractionAnalysisPanel snapshot={snapshot} />}
       </section>
     </main>
   );

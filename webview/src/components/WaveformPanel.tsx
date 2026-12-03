@@ -1,12 +1,24 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SignalSidebar } from './SignalSidebar';
 import type {
+  CurveElement,
+  CurveRequest,
   DerivedSignalDefinition,
   SignalDescriptor,
   SignalOperation,
   SystemSnapshot,
 } from '../model/types';
-import { defaultPlots, type PlotDefinition } from '../model/signalModel';
+import {
+  defaultPlots,
+  elementKey,
+  elementPlots,
+  initialPlots,
+  matchesModel,
+  plotsEverything,
+  withCurves,
+  type PlotDefinition,
+  type SignalModelFilter,
+} from '../model/signalModel';
 import {
   arrayStats,
   decimateIndices,
@@ -38,6 +50,8 @@ interface PlotPanelProps {
   xRange: NumericRange;
   rightSeries?: ChartSeries[];
   rightLabel?: string;
+  /** Shown when there is no curve to draw. */
+  emptyText: string;
   selectedSignalId: string;
   onSelect: (plotId: string) => void;
   onClose: (plotId: string) => void;
@@ -190,6 +204,7 @@ const PlotPanel = memo(function PlotPanel({
   xRange,
   rightSeries = noSeries,
   rightLabel,
+  emptyText,
   selectedSignalId,
   onSelect,
   onClose,
@@ -360,7 +375,7 @@ const PlotPanel = memo(function PlotPanel({
         </div>
       </div>
       {allSeries.length === 0 ? (
-        <div className="plot-empty">No matching signal in this snapshot.</div>
+        <div className="plot-empty">{emptyText}</div>
       ) : (
         <svg
           ref={measureChart}
@@ -518,18 +533,30 @@ function asSeries(
   }));
 }
 
+const modelFilters: Array<{ value: SignalModelFilter; label: string; title: string }> = [
+  { value: 'both', label: 'Both', title: 'Show EMT and RMS curves' },
+  { value: 'EMT', label: 'EMT', title: 'Show EMT curves only' },
+  { value: 'RMS', label: 'RMS', title: 'Show RMS curves only' },
+];
+const noElements: CurveElement[] = [];
+
 interface Props {
   snapshot: SystemSnapshot;
+  /** Requests from the topology so far, oldest first. */
+  curveRequests: CurveRequest[];
 }
 
-export function WaveformPanel({ snapshot }: Props) {
-  const [plots, setPlots] = useState<PlotDefinition[]>(() => defaultPlots(snapshot.signals));
+export function WaveformPanel({ snapshot, curveRequests }: Props) {
+  const [plots, setPlots] = useState<PlotDefinition[]>(() => initialPlots(snapshot));
+  const [modelFilter, setModelFilter] = useState<SignalModelFilter>('both');
+  // Elements picked on the topology: signals that arrive later (a new run) join
+  // them. 'default' fills the four figures with the whole system if it is small.
+  const [shown, setShown] = useState<CurveElement[] | 'default'>('default');
   const [selectedPlotId, setSelectedPlotId] = useState('plot-voltage');
   const [selectedSignalId, setSelectedSignalId] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(260);
   const [derivedDefinitions, setDerivedDefinitions] = useState<DerivedSignalDefinition[]>([]);
   const [layoutSystemId, setLayoutSystemId] = useState(snapshot.system.id);
-  const [layoutInitialized, setLayoutInitialized] = useState(snapshot.signals.length > 0);
   const plotCounter = useRef(5);
   const calculationCounter = useRef(1);
 
@@ -565,6 +592,7 @@ export function WaveformPanel({ snapshot }: Props) {
         ownerId: snapshot.system.id,
         ownerKind: 'system',
         category: 'output',
+        model: left.model === right.model ? left.model : 'mixed',
         label: definition.label,
         unit,
         time: count === left.time.length ? left.time : left.time.slice(0, count),
@@ -575,7 +603,11 @@ export function WaveformPanel({ snapshot }: Props) {
     }
     return signals;
   }, [derivedDefinitions, snapshot.signals, snapshot.system.id]);
-  const fullTimeRange = useMemo(() => timeExtent(allSignals), [allSignals]);
+  const visibleSignals = useMemo(
+    () => allSignals.filter((signal) => matchesModel(signal, modelFilter)),
+    [allSignals, modelFilter],
+  );
+  const fullTimeRange = useMemo(() => timeExtent(visibleSignals), [visibleSignals]);
   // null follows the full range, so a streaming run keeps growing on screen
   // without a state update (and an extra render) for every flush.
   const [zoomWindow, setZoomWindow] = useState<NumericRange | null>(null);
@@ -589,40 +621,42 @@ export function WaveformPanel({ snapshot }: Props) {
   }, [fullTimeRange, zoomWindow]);
 
   // Signal ids the plot layout has already seen. Signals that appear later
-  // (an RMS run next to an EMT one, or the reverse) join their default plot.
+  // (an RMS run next to an EMT one, or the reverse) join their fixed figure;
+  // a repeated run has the same ids, so it keeps the user's figures and curves.
   const knownSignalIds = useRef(new Set(snapshot.signals.map((signal) => signal.id)));
 
   useEffect(() => {
-    const rememberSignals = () => {
-      knownSignalIds.current = new Set(snapshot.signals.map((signal) => signal.id));
-    };
     if (snapshot.system.id !== layoutSystemId) {
-      rememberSignals();
-      const next = defaultPlots(snapshot.signals);
-      setPlots(next);
-      setSelectedPlotId(next[0]?.id ?? '');
+      knownSignalIds.current = new Set(snapshot.signals.map((signal) => signal.id));
+      setPlots(initialPlots(snapshot));
+      setShown('default');
+      setModelFilter('both');
+      setSelectedPlotId('plot-voltage');
       setSelectedSignalId('');
       setDerivedDefinitions([]);
       setZoomWindow(null);
       setLayoutSystemId(snapshot.system.id);
-      setLayoutInitialized(snapshot.signals.length > 0);
       calculationCounter.current = 1;
     } else if (snapshot.signals.length === 0) {
-      setLayoutInitialized(false);
       setZoomWindow(null);
-    } else if (!layoutInitialized && snapshot.signals.length > 0) {
-      rememberSignals();
-      const next = defaultPlots(snapshot.signals);
-      setPlots(next);
-      setSelectedPlotId(next[0]?.id ?? '');
-      setLayoutInitialized(true);
-    } else if (layoutInitialized) {
+    } else {
       const known = knownSignalIds.current;
       const added = snapshot.signals.filter((signal) => !known.has(signal.id));
       if (added.length === 0) {
         return;
       }
       added.forEach((signal) => known.add(signal.id));
+      if (shown !== 'default') {
+        const addedIds = new Set(added.map((signal) => signal.id));
+        const curves = elementPlots(snapshot, snapshot.signals, shown).map((plot) => (
+          { ...plot, signalIds: plot.signalIds.filter((id) => addedIds.has(id)) }
+        ));
+        setPlots((current) => withCurves(current, curves, 'add'));
+        return;
+      }
+      if (!plotsEverything(snapshot)) {
+        return;
+      }
       const additions = new Map(
         defaultPlots(added).map((plot) => [plot.id, plot.signalIds]),
       );
@@ -631,7 +665,27 @@ export function WaveformPanel({ snapshot }: Props) {
         return ids && ids.length > 0 ? { ...plot, signalIds: [...plot.signalIds, ...ids] } : plot;
       }));
     }
-  }, [layoutInitialized, layoutSystemId, snapshot.signals, snapshot.system.id]);
+  }, [layoutSystemId, shown, snapshot]);
+
+  // Declared after the layout effect: a request that arrives together with a new
+  // system applies to that system's fresh layout.
+  const appliedRequests = useRef(0);
+  useEffect(() => {
+    const requests = curveRequests.slice(appliedRequests.current);
+    appliedRequests.current = curveRequests.length;
+    for (const { elements, mode } of requests) {
+      const curves = elementPlots(snapshot, snapshot.signals, elements);
+      setPlots((current) => withCurves(current, curves, mode));
+      setShown((current) => {
+        if (mode === 'add' && current === 'default' && plotsEverything(snapshot)) {
+          return current;
+        }
+        const kept = mode === 'add' && current !== 'default' ? current : noElements;
+        const keys = new Set(kept.map(elementKey));
+        return [...kept, ...elements.filter((element) => !keys.has(elementKey(element)))];
+      });
+    }
+  }, [curveRequests, snapshot]);
 
   const signalsById = useMemo(
     () => new Map(allSignals.map((signal) => [signal.id, signal])),
@@ -640,7 +694,7 @@ export function WaveformPanel({ snapshot }: Props) {
   // The sidebar only lists ids, labels, units and owners. Keep one array for
   // as long as those are unchanged so the list is not re-rendered for every
   // streamed flush (the descriptor objects change, the catalog does not).
-  const signalCatalogKey = allSignals
+  const signalCatalogKey = visibleSignals
     .map((signal) => [
       signal.id,
       signal.label,
@@ -649,7 +703,7 @@ export function WaveformPanel({ snapshot }: Props) {
       signal.ownerId ?? signal.componentId ?? '',
     ].join('\u0001'))
     .join('\u0002');
-  const signalCatalog = useMemo(() => allSignals, [signalCatalogKey]);
+  const signalCatalog = useMemo(() => visibleSignals, [signalCatalogKey]);
   const catalogById = useMemo(
     () => new Map(signalCatalog.map((signal) => [signal.id, signal])),
     [signalCatalog],
@@ -666,13 +720,19 @@ export function WaveformPanel({ snapshot }: Props) {
     const plotSignals = plot.signalIds
       .map((id) => signalsById.get(id))
       .filter((signal): signal is SignalDescriptor => Boolean(signal));
-    const units = new Set(plotSignals.map((signal) => signal.unit).filter(Boolean));
+    // Colors follow the unfiltered list, so switching EMT/RMS does not recolor curves.
+    const series = asSeries(plotSignals, (signal) => signal.label)
+      .filter((item) => matchesModel(item.signal, modelFilter));
+    const units = new Set(series.map((item) => item.signal.unit).filter(Boolean));
     return {
       plot,
       yLabel: units.size === 1 ? `Value (${[...units][0]})` : 'Value',
-      series: asSeries(plotSignals, (signal) => signal.label),
+      series,
+      emptyText: plotSignals.length > 0
+        ? `No ${modelFilter} curves here. Switch to Both to see the others.`
+        : 'No curves. Select devices, nodes or lines in the System Viewer, or add signals from the right.',
     };
-  }), [plots, signalsById]);
+  }), [modelFilter, plots, signalsById]);
 
   const addPlot = () => {
     const id = `plot-custom-${plotCounter.current}`;
@@ -685,6 +745,18 @@ export function WaveformPanel({ snapshot }: Props) {
   const closePlot = useCallback((plotId: string) => {
     setPlots((current) => current.filter((plot) => plot.id !== plotId));
   }, []);
+
+  const closeAll = () => {
+    setPlots([]);
+    setShown(noElements);
+    setSelectedSignalId('');
+  };
+
+  const openFixedFigures = () => {
+    setPlots(initialPlots(snapshot));
+    setShown('default');
+    setSelectedPlotId('plot-voltage');
+  };
 
   const addSignal = useCallback((signal: SignalDescriptor) => {
     setSelectedSignalId(signal.id);
@@ -790,12 +862,35 @@ export function WaveformPanel({ snapshot }: Props) {
         <div className="waveform-header">
           <div className="waveform-title">
             <strong>Simulation results</strong>
-            <span>Select a plot, add signals from the right, or drag across a chart to zoom</span>
+            <span>Select elements in the System Viewer, add signals from the right, or drag across a chart to zoom</span>
           </div>
           <div className="time-controls" aria-label="Plot and time controls">
             <button type="button" onClick={addPlot} title="Create a new empty plot">
               + Plot
             </button>
+            <button
+              type="button"
+              onClick={closeAll}
+              disabled={plots.length === 0}
+              title="Close all figures"
+            >
+              Close all
+            </button>
+            <div className="model-switch" role="group" aria-label="Simulation shown">
+              <span>Show</span>
+              {modelFilters.map((item) => (
+                <button
+                  type="button"
+                  key={item.value}
+                  className={item.value === modelFilter ? 'active' : ''}
+                  aria-pressed={item.value === modelFilter}
+                  onClick={() => setModelFilter(item.value)}
+                  title={item.title}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               onClick={() => zoomTime(2)}
@@ -839,10 +934,11 @@ export function WaveformPanel({ snapshot }: Props) {
           {plots.length === 0 && (
             <div className="plot-layout-empty">
               <span>No plots in the layout.</span>
+              <button type="button" onClick={openFixedFigures}>Open voltage, current, power and angle</button>
               <button type="button" onClick={addPlot}>Create plot</button>
             </div>
           )}
-          {plotViews.map(({ plot, yLabel, series }) => (
+          {plotViews.map(({ plot, yLabel, series, emptyText }) => (
             <PlotPanel
               key={plot.id}
               plotId={plot.id}
@@ -851,6 +947,7 @@ export function WaveformPanel({ snapshot }: Props) {
               yLabel={yLabel}
               series={series}
               xRange={visibleTimeRange}
+              emptyText={emptyText}
               selectedSignalId={selectedSignalId}
               onSelect={setSelectedPlotId}
               onClose={closePlot}
@@ -890,6 +987,7 @@ export function WaveformPanel({ snapshot }: Props) {
         components={snapshot.components}
         connections={snapshot.connections}
         signals={signalCatalog}
+        focused={shown === 'default' ? noElements : shown}
         selectedSignalId={selectedSignalId}
         assignedSignalIds={assignedSignalIds}
         targetLabel={selectedPlot?.title ?? 'a new plot'}

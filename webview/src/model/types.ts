@@ -76,6 +76,8 @@ export interface SignalDescriptor {
   ownerId?: string;
   ownerKind?: 'system' | 'component' | 'connection';
   category?: 'state' | 'output';
+  /** Simulation the trace comes from; EMT when omitted, 'mixed' when calculated from both. */
+  model?: 'RMS' | 'mixed';
   label: string;
   unit: string;
   time: number[];
@@ -296,6 +298,15 @@ export interface SystemSnapshot {
   rmsSimulation?: RMSSimulationDescriptor;
   powerFlow?: PowerFlowDescriptor;
   layout?: SnapshotLayout;
+}
+
+/** A device, node (both components) or line picked on the topology. */
+export type CurveElement = NonNullable<Selection>;
+
+/** Curves of these elements, shown instead of ('replace') or next to ('add') the current ones. */
+export interface CurveRequest {
+  elements: CurveElement[];
+  mode: 'replace' | 'add';
 }
 
 export type Selection =
