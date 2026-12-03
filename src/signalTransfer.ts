@@ -56,7 +56,7 @@ export class SignalTransfer {
 	 */
 	prepare(
 		snapshot: Record<string, unknown>,
-		reason: 'load' | 'analysis' | 'request',
+		reason: 'load' | 'analysis' | 'request' | 'edit',
 		network: boolean,
 		signalsRetained = false,
 	): { snapshot: Record<string, unknown>; withheld?: WithheldSignals } {

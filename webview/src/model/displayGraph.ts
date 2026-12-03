@@ -35,6 +35,8 @@ export interface DisplayNode {
 export interface DisplayConnection {
   id: string;
   name: string;
+  icon?: ConnectionDescriptor['icon'];
+  outOfService?: boolean;
   source: string;
   target: string;
   /** What the inspector shows when this wire is selected; null when not selectable. */
@@ -141,6 +143,8 @@ export function buildDisplayGraph(
     connections.push({
       id: connection.id,
       name: connection.name,
+      icon: connection.icon,
+      outOfService: connection.outOfService,
       source: connection.source,
       target: connection.target,
       selectAs: { kind: 'connection', id: connection.id },

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { useEdgesState, useNodesState, type OnNodeDrag } from '@xyflow/react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEdgesState, useNodesState, useReactFlow, type OnNodeDrag } from '@xyflow/react';
 import { isInsideVsCode, onSystemSnapshot, requestSystemSnapshot, saveLayout, showCurves } from './bridge/vscode';
 import { Inspector } from './components/Inspector';
 import { PowerFlowContext } from './components/PowerFlowContext';
 import { SystemTree } from './components/SystemTree';
 import { Toolbar } from './components/Toolbar';
+import { TopologyOverview } from './components/TopologyOverview';
 import { TopologyView } from './components/TopologyView';
 import { mockSystem } from './model/mockSystem';
 import {
@@ -16,6 +17,13 @@ import {
   type SystemFlowEdge,
   type SystemFlowNode,
 } from './model/flowModel';
+import {
+  buildTopologyGraph,
+  busOfElement,
+  isLargeSystem,
+  neighborhoodOf,
+  subsystem,
+} from './model/largeSystem';
 import { elementKey } from './model/signalModel';
 import type { CurveElement, PortSide, Selection, SnapshotLayout, SystemSnapshot } from './model/types';
 
@@ -41,6 +49,27 @@ export function App() {
   // Selected elements; the inspector shows the first one.
   const [selected, setSelected] = useState<CurveElement[]>([]);
   const selection: Selection = selected[0] ?? null;
+  const { fitView } = useReactFlow();
+  // Large systems: topology overview, or (with a focus) the surroundings of one bus.
+  const [focus, setFocus] = useState<{ busId: string; hops: number }>();
+  const [lastBus, setLastBus] = useState<string>();
+  const graph = useMemo(
+    () => (isLargeSystem(layoutSnapshot) ? buildTopologyGraph(layoutSnapshot) : undefined),
+    [layoutSnapshot],
+  );
+  const isLarge = graph !== undefined;
+  const neighborhood = useMemo(
+    () => (graph && focus ? neighborhoodOf(graph, focus.busId, focus.hops) : []),
+    [focus, graph],
+  );
+  const canvasSnapshot = useMemo(
+    () => (isLarge ? subsystem(layoutSnapshot, neighborhood) : layoutSnapshot),
+    [isLarge, layoutSnapshot, neighborhood],
+  );
+  const selectedRef = useRef<CurveElement[]>([]);
+  useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
   const [showPowerFlow, setShowPowerFlow] = useState(true);
   // Side panels: visibility and width (px), remembered per webview in localStorage.
   const [panels, setPanels] = useState<{
@@ -101,8 +130,54 @@ export function App() {
 
   useEffect(() => {
     setSelected([]);
-    applyLayout(layoutFlow(layoutSnapshot));
-  }, [applyLayout, layoutSnapshot]);
+    setFocus(undefined);
+    setLastBus(undefined);
+  }, [layoutSnapshot]);
+
+  useEffect(() => {
+    if (!isLarge) {
+      applyLayout(layoutFlow(canvasSnapshot));
+      return;
+    }
+    // Another part of the system: nothing of the previous one stays on the canvas.
+    setNodes([]);
+    setEdges([]);
+    applyLayout(layoutFlow(canvasSnapshot).then((flow) => {
+      const keys = new Set(selectedRef.current.map(elementKey));
+      return {
+        nodes: flow.nodes.map((node) => (node.data.selectAs && node.data.role !== 'ground'
+          && keys.has(elementKey(node.data.selectAs)) ? { ...node, selected: true } : node)),
+        edges: flow.edges.map((edge) => (edge.selectable !== false && keys.has(`connection:${edge.id}`)
+          ? { ...edge, selected: true } : edge)),
+      };
+    }));
+  }, [applyLayout, canvasSnapshot, isLarge, setEdges, setNodes]);
+
+  const drawn = nodes.length > 0;
+  useEffect(() => {
+    if (!isLarge || !drawn) {
+      return undefined;
+    }
+    const frame = requestAnimationFrame(() => {
+      void fitView({ padding: 0.1, maxZoom: 1.2 });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [canvasSnapshot, drawn, fitView, isLarge]);
+
+  const showSurroundings = (busId: string) => {
+    setLastBus(busId);
+    // Two lines away, or one where that is already a crowded picture.
+    const hops = graph && neighborhoodOf(graph, busId, 2).length <= 20 ? 2 : 1;
+    setFocus({ busId, hops });
+  };
+  const openBus = (busId: string) => {
+    showSurroundings(busId);
+    setSelected([{ kind: 'component', id: busId }]);
+  };
+  const closeBus = () => {
+    setFocus(undefined);
+    setSelected([]);
+  };
 
   useEffect(() => {
     setEdges((currentEdges) => orientFlowEdges(nodes, currentEdges));
@@ -131,6 +206,11 @@ export function App() {
       next = others.length === selected.length ? [...selected, element] : others;
     }
     setSelected(next);
+    const busId = graph && !toggle ? busOfElement(layoutSnapshot, graph, element) : undefined;
+    if (busId && !neighborhood.includes(busId)) {
+      showSurroundings(busId); // the element is marked once they are laid out
+      return;
+    }
     // Mark the same elements on the canvas.
     const keys = new Set(next.map(elementKey));
     setNodes((current) => current.map((node) => {
@@ -145,7 +225,7 @@ export function App() {
   };
 
   const resetLayout = () => {
-    applyLayout(layoutFlow(snapshot, { useSavedLayout: false }));
+    applyLayout(layoutFlow(isLarge ? canvasSnapshot : snapshot, { useSavedLayout: false }));
   };
 
   // While nodes move, their wires use the simple automatic route; on drop ELK
@@ -230,17 +310,37 @@ export function App() {
     ? edges.find((edge) => edge.id === selection.id)
     : undefined;
 
+  // Another bus picked in the surroundings view, to move on to.
+  const nextBus = selection?.kind === 'component' && graph?.indexOf.has(selection.id)
+    && selected.length === 1 && selection.id !== focus?.busId ? selection.id : undefined;
+  const topologyView = (
+    <TopologyView
+      nodes={nodes}
+      edges={edges}
+      onNodesChange={onNodesChange}
+      onEdgesChange={onEdgesChange}
+      onNodeDragStart={onNodeDragStart}
+      onNodeDragStop={onNodeDragStop}
+      onSelectionChange={selectOnCanvas}
+      onPaneClick={() => setSelected([])}
+      selected={selected}
+      onShowCurves={(elements, mode) => showCurves({ elements, mode })}
+    />
+  );
+
   return (
     <main className="app-shell">
       <Toolbar
         systemName={snapshot.system.name}
+        capabilities={snapshot.capabilities}
         onResetLayout={resetLayout}
-        onSaveLayout={saveCurrentLayout}
+        onSaveLayout={isLarge ? undefined : saveCurrentLayout}
         showSignalsButton
         view="topology"
         powerFlow={snapshot.powerFlow}
         showPowerFlow={showPowerFlow}
         onTogglePowerFlow={() => setShowPowerFlow((shown) => !shown)}
+        onRunPowerFlow={() => setShowPowerFlow(true)}
         treeOpen={panels.treeOpen}
         onToggleTree={() => setPanels((current) => ({ ...current, treeOpen: !current.treeOpen }))}
         inspectorOpen={panels.inspectorOpen}
@@ -284,18 +384,34 @@ export function App() {
         <div className="topology-stage">
           <div className="topology-panel">
             <PowerFlowContext.Provider value={{ powerFlow: snapshot.powerFlow, visible: showPowerFlow }}>
-              <TopologyView
-                nodes={nodes}
-                edges={edges}
-                onNodesChange={onNodesChange}
-                onEdgesChange={onEdgesChange}
-                onNodeDragStart={onNodeDragStart}
-                onNodeDragStop={onNodeDragStop}
-                onSelectionChange={selectOnCanvas}
-                onPaneClick={() => setSelected([])}
-                selected={selected}
-                onShowCurves={(elements, mode) => showCurves({ elements, mode })}
-              />
+              {!graph && topologyView}
+              {graph && !focus && (
+                <TopologyOverview graph={graph} focusId={lastBus} onOpenBus={openBus} />
+              )}
+              {graph && focus && (
+                <div className="surroundings">
+                  {topologyView}
+                  <div className="overview-bar">
+                    <button type="button" onClick={closeBus} title="Back to the whole topology">← Overview</button>
+                    <span title="(+n) after a bus name: n lines of this bus lead to buses not shown">
+                      Bus {graph.names[graph.indexOf.get(focus.busId) ?? 0]} ·{' '}
+                      {neighborhood.length} of {graph.ids.length} buses
+                    </span>
+                    <label title="Show the buses at most this many lines away">
+                      Lines away{' '}
+                      <select
+                        value={focus.hops}
+                        onChange={(event) => setFocus({ ...focus, hops: Number(event.target.value) })}
+                      >
+                        {[1, 2, 3, 4, 5].map((hops) => <option key={hops} value={hops}>{hops}</option>)}
+                      </select>
+                    </label>
+                    {nextBus && (
+                      <button type="button" onClick={() => openBus(nextBus)}>Go to selected bus</button>
+                    )}
+                  </div>
+                </div>
+              )}
             </PowerFlowContext.Provider>
           </div>
           {panels.inspectorOpen && (

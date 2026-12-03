@@ -1,13 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { SignalSidebar } from './SignalSidebar';
 import type {
   CurveElement,
   CurveRequest,
-  DerivedSignalDefinition,
   SignalDescriptor,
-  SignalOperation,
   SystemSnapshot,
 } from '../model/types';
+import { evaluateFormula, type CompiledFormula } from '../model/signalFormula';
 import {
   defaultPlots,
   elementKey,
@@ -15,6 +14,7 @@ import {
   initialPlots,
   matchesModel,
   plotsEverything,
+  withAngleUnit,
   withCurves,
   type PlotDefinition,
   type SignalModelFilter,
@@ -29,10 +29,17 @@ import {
 // Drawing width until the chart is measured, and the narrowest one drawn.
 const initialWidth = 1000;
 const minimumWidth = 280;
+// Below this width the time axis gets fewer ticks.
+const narrowWidth = 480;
 const height = 224;
-const margin = { left: 84, right: 84, top: 20, bottom: 42 };
+const margin = { left: 60, right: 72, top: 20, bottom: 28 };
 // Time slots per trace; each keeps up to four samples (first/min/max/last).
 const plotBuckets = 600;
+
+interface DerivedSignalDefinition {
+  id: string;
+  formula: CompiledFormula;
+}
 
 interface ChartSeries {
   signal: SignalDescriptor;
@@ -45,7 +52,6 @@ interface PlotPanelProps {
   plotId: string;
   active: boolean;
   title: string;
-  yLabel: string;
   series: ChartSeries[];
   xRange: NumericRange;
   rightSeries?: ChartSeries[];
@@ -92,6 +98,11 @@ function finiteExtent(series: ChartSeries[], xRange: NumericRange): NumericRange
   if (!Number.isFinite(minimum) || !Number.isFinite(maximum)) {
     return [0, 1];
   }
+  // Rounding noise around zero (an angle relative to itself) is a constant zero.
+  if (Math.max(Math.abs(minimum), Math.abs(maximum)) < 1e-12) {
+    minimum = 0;
+    maximum = 0;
+  }
   if (minimum === maximum) {
     const padding = Math.max(Math.abs(minimum) * 0.05, 0.05);
     minimum -= padding;
@@ -117,37 +128,47 @@ function timeExtent(signals: SignalDescriptor[]): NumericRange {
     : [0, 1];
 }
 
-function decimalPlacesForInterval(interval: number): number {
-  const absolute = Math.abs(interval);
-  if (!Number.isFinite(absolute) || absolute === 0) {
-    return 2;
-  }
-  for (let places = 0; places <= 12; places += 1) {
-    const scale = 10 ** places;
-    const rounded = Math.round(absolute * scale) / scale;
-    if (Math.abs(absolute - rounded) <= Math.max(absolute * 1e-9, 1e-15)) {
-      return places;
-    }
-  }
-  return 12;
-}
-
-function tickLabel(value: number, interval?: number): string {
+function tickLabel(value: number): string {
   const magnitude = Math.abs(value);
   if (!Number.isFinite(value)) {
     return String(value);
-  }
-  if (interval !== undefined) {
-    const places = decimalPlacesForInterval(interval);
-    if (places > 10 || magnitude >= 1e9) {
-      return value.toExponential(Math.min(6, Math.max(1, places - 1)));
-    }
-    return value.toFixed(places);
   }
   if ((magnitude > 0 && magnitude < 0.001) || magnitude >= 1000) {
     return value.toExponential(1);
   }
   return value.toFixed(magnitude < 10 ? 2 : 1).replace(/\.00$/, '');
+}
+
+interface AxisLabels {
+  labels: string[];
+  /** Power of ten shared by all ticks, such as "×e-3"; empty for e0. */
+  multiplier: string;
+}
+
+/**
+ * Tick labels with two significant digits and one power of ten for the axis.
+ * A narrow range (such as 0.999 to 1.001) gets the fewest extra digits that
+ * keep its ticks distinct.
+ */
+function axisLabels(ticks: number[]): AxisLabels {
+  const maximum = Math.max(...ticks.map(Math.abs));
+  if (!Number.isFinite(maximum) || maximum === 0) {
+    return { labels: ticks.map(String), multiplier: '' };
+  }
+  const exponent = Number(maximum.toExponential(1).split('e')[1]);
+  // Ticks that miss zero only by rounding noise are zero.
+  const mantissas = ticks.map((tick) =>
+    Math.abs(tick) < maximum * 1e-9 ? 0 : tick / 10 ** exponent);
+  const format = (digits: number) => mantissas.map((value) =>
+    value === 0 ? '0' : value.toPrecision(digits));
+  let labels = format(2);
+  for (let digits = 3; digits <= 8 && new Set(labels).size < labels.length; digits += 1) {
+    labels = format(digits);
+  }
+  return {
+    labels,
+    multiplier: exponent === 0 ? '' : `×e${exponent}`,
+  };
 }
 
 interface PointsCacheEntry {
@@ -199,7 +220,6 @@ const PlotPanel = memo(function PlotPanel({
   plotId,
   active,
   title,
-  yLabel,
   series,
   xRange,
   rightSeries = noSeries,
@@ -214,12 +234,14 @@ const PlotPanel = memo(function PlotPanel({
   // The chart is drawn 1:1 at the width it is shown, so it fills the space up to the signal pane.
   const [width, setWidth] = useState(initialWidth);
   const measureChart = useCallback((svg: SVGSVGElement) => {
-    const observer = new ResizeObserver(([entry]) => {
+    const apply = (measured: number) => {
       // Zero while the panel is hidden: keep the last width.
-      if (entry.contentRect.width > 0) {
-        setWidth(Math.max(minimumWidth, Math.round(entry.contentRect.width)));
+      if (measured > 0) {
+        setWidth(Math.max(minimumWidth, Math.round(measured)));
       }
-    });
+    };
+    apply(svg.getBoundingClientRect().width);
+    const observer = new ResizeObserver(([entry]) => apply(entry.contentRect.width));
     observer.observe(svg);
     return () => observer.disconnect();
   }, []);
@@ -228,16 +250,19 @@ const PlotPanel = memo(function PlotPanel({
   const allSeries = [...series, ...rightSeries];
   const leftRange = finiteExtent(series, xRange);
   const rightRange = finiteExtent(rightSeries, xRange);
-  const xTicks = Array.from({ length: 5 }, (_, index) =>
-    xRange[0] + ((xRange[1] - xRange[0]) * index) / 4,
+  const xTickSteps = width < narrowWidth ? 2 : 4;
+  const xTicks = Array.from({ length: xTickSteps + 1 }, (_, index) =>
+    xRange[0] + ((xRange[1] - xRange[0]) * index) / xTickSteps,
   );
-  const xTickInterval = (xRange[1] - xRange[0]) / 4;
   const yTicks = Array.from({ length: 5 }, (_, index) =>
     leftRange[0] + ((leftRange[1] - leftRange[0]) * index) / 4,
   );
   const rightTicks = Array.from({ length: 5 }, (_, index) =>
     rightRange[0] + ((rightRange[1] - rightRange[0]) * index) / 4,
   );
+  const xAxis = axisLabels(xTicks);
+  const yAxis = axisLabels(yTicks);
+  const rightAxis = axisLabels(rightTicks);
   const plotWidth = width - margin.left - margin.right;
   const plotHeight = height - margin.top - margin.bottom;
 
@@ -406,13 +431,13 @@ const PlotPanel = memo(function PlotPanel({
                   y2={y}
                 />
                 <text className="chart-tick" x={margin.left - 10} y={y + 4} textAnchor="end">
-                  {tickLabel(tick)}
+                  {yAxis.labels[index]}
                 </text>
               </g>
             );
           })}
           {xTicks.map((tick, index) => {
-            const x = margin.left + (plotWidth * index) / 4;
+            const x = margin.left + (plotWidth * index) / xTickSteps;
             return (
               <g key={`x-${tick}`}>
                 <line
@@ -423,11 +448,25 @@ const PlotPanel = memo(function PlotPanel({
                   y2={height - margin.bottom}
                 />
                 <text className="chart-tick" x={x} y={height - 9} textAnchor="middle">
-                  {tickLabel(tick, xTickInterval)}
+                  {xAxis.labels[index]}
                 </text>
               </g>
             );
           })}
+          {/* Powers of ten: right end of the time axis, top of the value axes. */}
+          <text className="chart-tick" x={width - 6} y={height - 9} textAnchor="end">
+            {`${xAxis.multiplier} s`.trim()}
+          </text>
+          {series.length > 0 && (
+            <text className="chart-tick" x={margin.left} y={margin.top - 6}>
+              {yAxis.multiplier}
+            </text>
+          )}
+          {rightSeries.length > 0 && (
+            <text className="chart-tick" x={width - margin.right} y={margin.top - 6} textAnchor="end">
+              {rightAxis.multiplier}
+            </text>
+          )}
           <line
             className="chart-axis"
             x1={margin.left}
@@ -460,7 +499,7 @@ const PlotPanel = memo(function PlotPanel({
                     x={width - margin.right + 10}
                     y={y + 4}
                   >
-                    {tickLabel(tick)}
+                    {rightAxis.labels[index]}
                   </text>
                 );
               })}
@@ -493,15 +532,6 @@ const PlotPanel = memo(function PlotPanel({
               height={plotHeight}
             />
           )}
-          <text
-            className="chart-label"
-            x={18}
-            y={height / 2}
-            textAnchor="middle"
-            transform={`rotate(-90 18 ${height / 2})`}
-          >
-            {yLabel}
-          </text>
           {rightLabel && rightSeries.length > 0 && (
             <text
               className="chart-label chart-label-right"
@@ -513,9 +543,6 @@ const PlotPanel = memo(function PlotPanel({
               {rightLabel}
             </text>
           )}
-          <text className="chart-label" x={width / 2} y={height - 1} textAnchor="middle">
-            Time (s)
-          </text>
         </svg>
       )}
     </section>
@@ -561,42 +588,20 @@ export function WaveformPanel({ snapshot, curveRequests }: Props) {
   const calculationCounter = useRef(1);
 
   const allSignals = useMemo(() => {
-    const signals = [...snapshot.signals];
+    const signals = snapshot.signals.map(withAngleUnit);
     const signalsById = new Map(signals.map((signal) => [signal.id, signal]));
     for (const definition of derivedDefinitions) {
-      const left = signalsById.get(definition.leftId);
-      const right = signalsById.get(definition.rightId);
-      if (!left || !right) {
+      const result = evaluateFormula(definition.formula, signalsById);
+      if (!result) {
         continue;
       }
-      const count = Math.min(
-        left.time.length,
-        left.values.length,
-        right.time.length,
-        right.values.length,
-      );
-      const values = Array.from({ length: count }, (_, index) => {
-        const a = left.values[index];
-        const b = right.values[index];
-        if (definition.operation === 'magnitude') {
-          return Math.hypot(a, b);
-        }
-        return definition.operation === 'power' ? a * b : a - b;
-      });
-      const sameUnit = left.unit === right.unit ? left.unit : '';
-      const unit = definition.operation === 'power'
-        ? [left.unit, right.unit].filter(Boolean).join('·')
-        : sameUnit;
       const signal: SignalDescriptor = {
         id: definition.id,
         ownerId: snapshot.system.id,
         ownerKind: 'system',
         category: 'output',
-        model: left.model === right.model ? left.model : 'mixed',
-        label: definition.label,
-        unit,
-        time: count === left.time.length ? left.time : left.time.slice(0, count),
-        values,
+        label: definition.formula.label,
+        ...result,
       };
       signals.push(signal);
       signalsById.set(signal.id, signal);
@@ -704,10 +709,6 @@ export function WaveformPanel({ snapshot, curveRequests }: Props) {
     ].join('\u0001'))
     .join('\u0002');
   const signalCatalog = useMemo(() => visibleSignals, [signalCatalogKey]);
-  const catalogById = useMemo(
-    () => new Map(signalCatalog.map((signal) => [signal.id, signal])),
-    [signalCatalog],
-  );
   // Closing the selected plot falls back to the first remaining plot.
   const selectedPlot = plots.find((plot) => plot.id === selectedPlotId) ?? plots[0];
   const activePlotId = selectedPlot?.id ?? '';
@@ -726,11 +727,11 @@ export function WaveformPanel({ snapshot, curveRequests }: Props) {
     const units = new Set(series.map((item) => item.signal.unit).filter(Boolean));
     return {
       plot,
-      yLabel: units.size === 1 ? `Value (${[...units][0]})` : 'Value',
+      title: units.size > 0 ? `${plot.title} (${[...units].join(', ')})` : plot.title,
       series,
       emptyText: plotSignals.length > 0
         ? `No ${modelFilter} curves here. Switch to Both to see the others.`
-        : 'No curves. Select devices, nodes or lines in the System Viewer, or add signals from the right.',
+        : 'No curves. Select devices, nodes or lines in the System Viewer, or add them from the signal list.',
     };
   }), [modelFilter, plots, signalsById]);
 
@@ -783,29 +784,10 @@ export function WaveformPanel({ snapshot, curveRequests }: Props) {
     setSelectedSignalId((current) => (current === signalId ? '' : current));
   }, []);
 
-  const calculateSignal = useCallback((
-    leftId: string,
-    rightId: string,
-    operation: SignalOperation,
-  ) => {
-    const left = catalogById.get(leftId);
-    const right = catalogById.get(rightId);
-    if (!left || !right) {
-      return;
-    }
-    const symbol = operation === 'magnitude' ? '√' : operation === 'power' ? '×' : '−';
-    const label = operation === 'magnitude'
-      ? `√(${left.label}² + ${right.label}²)`
-      : `${left.label} ${symbol} ${right.label}`;
-    const id = `calculated-${operation}-${calculationCounter.current}`;
+  const calculateSignal = useCallback((formula: CompiledFormula) => {
+    const id = `calculated-${calculationCounter.current}`;
     calculationCounter.current += 1;
-    setDerivedDefinitions((current) => [...current, {
-      id,
-      leftId,
-      rightId,
-      operation,
-      label,
-    }]);
+    setDerivedDefinitions((current) => [...current, { id, formula }]);
     setSelectedSignalId(id);
     if (!activePlotId) {
       const plotId = `plot-custom-${plotCounter.current}`;
@@ -819,7 +801,7 @@ export function WaveformPanel({ snapshot, curveRequests }: Props) {
         ? { ...plot, signalIds: [...plot.signalIds, id] }
         : plot,
     ));
-  }, [activePlotId, catalogById]);
+  }, [activePlotId]);
 
   const fullSpan = fullTimeRange[1] - fullTimeRange[0];
   const visibleSpan = visibleTimeRange[1] - visibleTimeRange[0];
@@ -856,28 +838,35 @@ export function WaveformPanel({ snapshot, curveRequests }: Props) {
   return (
     <section
       className="signals-workspace"
-      style={{ gridTemplateColumns: `minmax(0, 1fr) 4px ${sidebarWidth}px` }}
+      style={{ '--signal-sidebar-width': `${sidebarWidth}px` } as CSSProperties}
     >
       <section className="waveform-panel" aria-label="Simulation plots">
-        <div className="waveform-header">
-          <div className="waveform-title">
-            <strong>Simulation results</strong>
-            <span>Select elements in the System Viewer, add signals from the right, or drag across a chart to zoom</span>
-          </div>
-          <div className="time-controls" aria-label="Plot and time controls">
-            <button type="button" onClick={addPlot} title="Create a new empty plot">
-              + Plot
-            </button>
-            <button
-              type="button"
-              onClick={closeAll}
-              disabled={plots.length === 0}
-              title="Close all figures"
-            >
-              Close all
-            </button>
-            <div className="model-switch" role="group" aria-label="Simulation shown">
-              <span>Show</span>
+        <div className="waveform-header" role="toolbar" aria-label="Plot and time controls">
+          <div className="plot-controls">
+            <div className="control-group">
+              <button
+                type="button"
+                onClick={addPlot}
+                title="Create a new empty plot"
+                aria-label="Create a new empty plot"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                onClick={closeAll}
+                disabled={plots.length === 0}
+                title="Close all figures"
+                aria-label="Close all figures"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" />
+                </svg>
+              </button>
+            </div>
+            <div className="control-group model-switch" role="group" aria-label="Simulation shown">
               {modelFilters.map((item) => (
                 <button
                   type="button"
@@ -891,29 +880,43 @@ export function WaveformPanel({ snapshot, curveRequests }: Props) {
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={() => zoomTime(2)}
-              disabled={visibleSpan >= fullSpan}
-              title="Zoom out horizontally"
-            >
-              −
-            </button>
-            <button
-              type="button"
-              onClick={() => zoomTime(0.5)}
-              disabled={visibleSpan <= fullSpan / 500}
-              title="Zoom in horizontally"
-            >
-              +
-            </button>
-            <button
-              type="button"
-              onClick={() => setZoomWindow(null)}
-              disabled={visibleSpan >= fullSpan}
-            >
-              Reset
-            </button>
+          </div>
+          <div className="time-controls">
+            <div className="control-group">
+              <button
+                type="button"
+                onClick={() => zoomTime(2)}
+                disabled={visibleSpan >= fullSpan}
+                title="Zoom out horizontally"
+                aria-label="Zoom out horizontally"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5M7.5 10.5h6" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                onClick={() => zoomTime(0.5)}
+                disabled={visibleSpan <= fullSpan / 500}
+                title="Zoom in horizontally"
+                aria-label="Zoom in horizontally"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5M7.5 10.5h6M10.5 7.5v6" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomWindow(null)}
+                disabled={visibleSpan >= fullSpan}
+                title="Show the full time range"
+                aria-label="Show the full time range"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M4 5v14M20 5v14M7.5 12h9M10 9l-3 3 3 3M14 9l3 3-3 3" />
+                </svg>
+              </button>
+            </div>
             <input
               type="range"
               min="0"
@@ -938,13 +941,12 @@ export function WaveformPanel({ snapshot, curveRequests }: Props) {
               <button type="button" onClick={addPlot}>Create plot</button>
             </div>
           )}
-          {plotViews.map(({ plot, yLabel, series, emptyText }) => (
+          {plotViews.map(({ plot, title, series, emptyText }) => (
             <PlotPanel
               key={plot.id}
               plotId={plot.id}
               active={plot.id === activePlotId}
-              title={plot.title}
-              yLabel={yLabel}
+              title={title}
               series={series}
               xRange={visibleTimeRange}
               emptyText={emptyText}

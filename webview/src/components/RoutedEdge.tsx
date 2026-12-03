@@ -72,8 +72,10 @@ export function RoutedEdge({
     const dx = (targetX - sourceX) * (forward ? 1 : -1);
     const dy = (targetY - sourceY) * (forward ? 1 : -1);
     const arrow = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? '→' : '←') : (dy >= 0 ? '↓' : '↑');
-    flowText = forward
-      ? `${arrow} ${formatPQ(branchFlow.P, branchFlow.Q)}`
+    flowText = forward || branchFlow.PTo === null || branchFlow.QTo === null
+      ? `${arrow} ${forward
+        ? formatPQ(branchFlow.P, branchFlow.Q)
+        : formatPQ(-branchFlow.P, -branchFlow.Q)}`
       : `${arrow} ${formatPQ(-branchFlow.PTo, -branchFlow.QTo)}`;
   }
 
@@ -151,7 +153,7 @@ export function RoutedEdge({
         id={id}
         path={path}
         markerEnd={markerEnd}
-        className={selected ? 'route-edge selected' : 'route-edge'}
+        className={`route-edge${selected ? ' selected' : ''}${data?.outOfService ? ' out-of-service' : ''}`}
         interactionWidth={18}
       />
 
@@ -162,6 +164,17 @@ export function RoutedEdge({
             transform: `translate(-50%, -50%) translate(${labelPosition.x}px, ${labelPosition.y}px)`,
           }}
         >
+          {data?.icon === 'transformer' && (
+            <svg className="edge-icon" viewBox="0 0 32 20" aria-label="Transformer">
+              <circle cx={12} cy={10} r={8} />
+              <circle cx={20} cy={10} r={8} />
+            </svg>
+          )}
+          {data?.icon === 'switch' && (
+            <svg className="edge-icon" viewBox="0 0 32 20" aria-label={data.outOfService ? 'Open switch' : 'Closed switch'}>
+              <rect x={8} y={2} width={16} height={16} className={data.outOfService ? '' : 'closed'} />
+            </svg>
+          )}
           {data?.label}
           {flowText && (
             <div className={powerFlow?.converged ? 'edge-flow' : 'edge-flow warning'}>{flowText}</div>

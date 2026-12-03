@@ -67,6 +67,14 @@ function SourceBody({ icon }: { icon: string }) {
           <path d="M14 22c2.7-5 5.3-5 8 0s5.3 5 8 0" {...stroke} />
         </>
       );
+    case 'storage':
+      // Battery: two cells.
+      return (
+        <>
+          <rect x={BODY} y={BODY} width={28} height={28} rx={2} {...stroke} />
+          <path d="M14 18h16M18 22h8M14 27h16M18 31h8" {...stroke} strokeWidth={1.4} />
+        </>
+      );
     case 'motor':
       return (
         <>
@@ -166,11 +174,12 @@ export function SystemNode({ data, selected }: NodeProps<SystemFlowNode>) {
   let flow: string | undefined;
   if (powerFlow && role === 'bus') {
     const bus = powerFlow.buses[component.id];
-    flow = bus && `${bus.V.toFixed(3)} ∠ ${bus.thetaDeg.toFixed(1)}°`;
+    flow = bus && `${bus.V.toFixed(3)} ∠ ${bus.thetaDeg.toFixed(1)}°${
+      bus.Vbase ? ` · ${(bus.V * bus.Vbase / 1e3).toPrecision(4)} kV` : ''}`;
   } else if (powerFlow && data.selectAs?.kind === 'connection') {
     // A branch to ground drawn as a load: it absorbs S_from - S_to whichever end is the bus.
     const branch = powerFlow.connections[data.selectAs.id];
-    flow = branch && formatPQ(branch.P - branch.PTo, branch.Q - branch.QTo);
+    flow = branch && formatPQ(branch.P - (branch.PTo ?? 0), branch.Q - (branch.QTo ?? 0));
   } else if (powerFlow && role !== 'ground') {
     const device = powerFlow.components[component.id];
     flow = device && formatPQ(device.P, device.Q);
@@ -178,7 +187,8 @@ export function SystemNode({ data, selected }: NodeProps<SystemFlowNode>) {
 
   return (
     <div
-      className={`system-node role-${role} kind-${component.kind} ${selected ? 'selected' : ''}`}
+      className={`system-node role-${role} kind-${component.kind} ${selected ? 'selected' : ''}${
+        component.outOfService ? ' out-of-service' : ''}`}
       style={{ width, height }}
       title={role === 'ground' ? 'Ground' : undefined}
     >

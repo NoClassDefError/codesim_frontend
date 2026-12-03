@@ -20,7 +20,7 @@ This repository contains only the extension. The Python backend (`codesimpy`) li
 
 1. Install the extension (see [Development](#development) to build a VSIX).
 2. Install the backend into a Python environment with `pip install codesimpy`, then run `Python: Select Interpreter` and choose that environment.
-3. Run `CodeSim: Select Backend` (or click the backend path in the sidebar) and choose **Installed package (pip)**, **Source checkout…**, or **Automatic**.
+3. Run `CodeSim: Select Backend` (or click the backend path in the sidebar) and choose **Select on your own…** (a source folder), **codesim**, **peslite**, or **pandapower** (packages installed in that environment).
 4. Open the **CodeSim** activity-bar container and press the power button to start the backend.
 5. Pick a system from the drop-down; it loads immediately.
 
@@ -32,7 +32,7 @@ This repository contains only the extension. The Python backend (`codesimpy`) li
 | --- | --- |
 | `codesim: Open System Viewer` | Focus the topology view |
 | `codesim: Open Signals` | Open the signals and analysis panel |
-| `CodeSim: Select Backend` | Use the pip-installed `codesimpy`, a source checkout (project root or its `codesimpy` directory), or automatic detection |
+| `CodeSim: Select Backend` | Use a source folder of your own, or the pip-installed `codesimpy`, `peslite` or `pandapower` |
 | `CodeSim: Select User Workspace Folder` | Select the folder scanned for user-defined `@system` classes and `.cir` netlists |
 | `CodeSim: New Netlist System` | Create a runnable `.cir` template in the user workspace (or, from the Explorer context menu, in the clicked folder) and open it |
 
@@ -41,18 +41,18 @@ This repository contains only the extension. The Python backend (`codesimpy`) li
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `codesim-frontend.backendPath` | empty | Source checkout containing the `codesimpy` package. When empty or unavailable, the open workspace folders are checked. Leave empty to use a pip-installed backend. |
-| `codesim-frontend.useInstalledBackend` | `false` | Always run the `codesimpy` installed in the selected interpreter, ignoring `backendPath` and workspace checkouts. |
+| `codesim-frontend.installedBackend` | empty | Run the `codesimpy`, `peslite` or `pandapower` installed in the selected interpreter, ignoring `backendPath` and workspace checkouts. Replaces `useInstalledBackend`. |
 | `codesim-frontend.userWorkspace` | empty | Folder scanned for user-defined `@system` classes and `.cir` netlists. Empty uses the first workspace folder; relative paths are resolved against it. |
 
 The extension uses the interpreter selected by the Microsoft Python extension for the current workspace. There is no separate `pythonExecutable` setting; after changing the interpreter, restart the CodeSim backend.
 
 ### Backend discovery
 
-When the backend starts, the extension looks for it in this order:
+The package in `codesim-frontend.installedBackend` is used when set. Otherwise, when the backend starts, the extension looks for it in this order:
 
 1. A source checkout at `codesim-frontend.backendPath`.
 2. A source checkout in an open workspace folder (or its `codesim` subfolder).
-3. A `codesimpy` package installed in the selected interpreter (for example with pip). It is detected by checking whether that interpreter can import `codesimpy.api.cli`. The backend then runs in the user workspace folder.
+3. A `codesimpy` package installed in the selected interpreter (for example with pip). It is detected by checking whether that interpreter finds `codesimpy` with `api/cli.py`. The backend then runs in the user workspace folder.
 
 A source checkout takes precedence, so local edits are used during backend development. The Output panel (**CodeSim** channel) logs which backend was chosen.
 
@@ -149,3 +149,22 @@ The package is written as `codesim-frontend-<version>.vsix` in the repository ro
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE). Bundled third-party components are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). Use of the CodeSim name and logo is covered by [TRADEMARKS.md](TRADEMARKS.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## pandapower networks
+
+Run **CodeSim: Select Backend** and choose **pandapower** to view pandapower networks and solve their power flow. This backend is part of the extension; it needs `pandapower` in the selected Python interpreter, not codesimpy. Besides some example networks it lists, from the user systems folder:
+
+- `.json` files written by `pandapower.to_json`;
+- functions without required arguments annotated `-> pp.pandapowerNet` in `.py` files (the file runs only when the network is loaded):
+
+```python
+import pandapower as pp
+import pandapower.networks as pn
+
+def my_network() -> pp.pandapowerNet:
+    net = pn.case14()
+    net.load.p_mw *= 1.1
+    return net
+```
+
+EMT, RMS, small-signal and interaction analysis are disabled: these networks have no dynamic model.

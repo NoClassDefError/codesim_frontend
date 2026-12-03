@@ -4,6 +4,8 @@ export type ComponentKind =
   | 'gfm'
   | 'gfl'
   | 'generator'
+  | 'sgen'
+  | 'storage'
   | 'load'
   | 'motor'
   | 'capacitor'
@@ -39,6 +41,8 @@ export interface ComponentDescriptor {
   icon?: string;
   portType?: string;
   parameters: ParameterDescriptor[];
+  /** Drawn dimmed. */
+  outOfService?: boolean;
   classSource?: SourceReference;
   instanceSource?: SourceReference;
 }
@@ -50,6 +54,10 @@ export interface ConnectionDescriptor {
   target: string;
   sourceHandle?: PortSide;
   targetHandle?: PortSide;
+  /** Symbol on the line. */
+  icon?: 'transformer' | 'switch';
+  /** Out of service, or opened by a switch: drawn dashed. */
+  outOfService?: boolean;
   parameters?: ParameterDescriptor[];
   sourceReference?: SourceReference;
 }
@@ -82,16 +90,6 @@ export interface SignalDescriptor {
   unit: string;
   time: number[];
   values: number[];
-}
-
-export type SignalOperation = 'magnitude' | 'power' | 'error';
-
-export interface DerivedSignalDefinition {
-  id: string;
-  leftId: string;
-  rightId: string;
-  operation: SignalOperation;
-  label: string;
 }
 
 export interface SmallSignalMode {
@@ -266,22 +264,31 @@ export interface PowerFlowDescriptor {
   Sbase: number;
   Vbase: number;
   /** Bus voltage magnitude and angle. */
-  buses: Record<string, { V: number; thetaDeg: number }>;
+  buses: Record<string, {
+    V: number;
+    thetaDeg: number;
+    /** Base voltage of this bus (V), where buses have different ones. */
+    Vbase?: number;
+  }>;
   /** Power each device injects into the network. */
   components: Record<string, { P: number; Q: number }>;
-  /** Branch flow: P/Q leave the source end, PTo/QTo arrive at the target end. */
+  /** Branch flow: P/Q leave the source end, PTo/QTo arrive at the target end (null: unknown). */
   connections: Record<string, {
     P: number;
     Q: number;
-    PTo: number;
-    QTo: number;
+    PTo: number | null;
+    QTo: number | null;
     I: number;
-    loss: number;
+    loss: number | null;
   }>;
 }
 
+/** What a backend can run; a snapshot without a list supports everything. */
+export type Capability = 'powerFlow' | 'compile' | 'simulation' | 'rms' | 'smallSignal' | 'interaction';
+
 export interface SystemSnapshot {
   schemaVersion: number;
+  capabilities?: Capability[];
   system: {
     id: string;
     name: string;

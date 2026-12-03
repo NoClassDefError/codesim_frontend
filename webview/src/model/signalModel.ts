@@ -25,6 +25,20 @@ export function rmsPlotSignals(rms: RMSSimulationDescriptor | undefined): Signal
   ));
 }
 
+const angleName = /(^|[._])(theta|θ|angle)(?=$|[^a-zα-ω])/i;
+
+/**
+ * Backends send internal angles (theta states, angle outputs) in radians and
+ * without a unit, unlike bus angles, which are marked `deg`. Netlist probes
+ * have any name and unit, so they are left alone.
+ */
+export function withAngleUnit(signal: SignalDescriptor): SignalDescriptor {
+  const isProbe = signal.ownerKind === 'system' && signal.category !== 'state';
+  return !signal.unit && !isProbe && angleName.test(signal.label)
+    ? { ...signal, unit: 'rad' }
+    : signal;
+}
+
 export interface PlotDefinition {
   id: string;
   title: string;

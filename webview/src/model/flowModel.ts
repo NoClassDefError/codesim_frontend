@@ -36,6 +36,9 @@ export interface SystemNodeData extends Record<string, unknown> {
 
 export interface RoutedEdgeData extends Record<string, unknown> {
   label: string;
+  /** Symbol on the line. */
+  icon?: 'transformer' | 'switch';
+  outOfService?: boolean;
   waypoint?: { x: number; y: number };
   /** Orthogonal route from the automatic layout; dropped when an endpoint moves. */
   points?: Point[];
@@ -447,12 +450,15 @@ export function topologySignature(snapshot: SystemSnapshot): string {
       component.name,
       component.kind,
       component.icon,
+      component.outOfService,
     ]),
     snapshot.connections.map((connection) => [
       connection.id,
       connection.name,
       connection.source,
       connection.target,
+      connection.icon,
+      connection.outOfService,
     ]),
     snapshot.layout ?? null,
   ]);
@@ -711,6 +717,8 @@ export function snapshotToFlow(
       focusable: connection.selectAs !== null,
       data: {
         label: connection.name,
+        icon: connection.icon,
+        outOfService: connection.outOfService,
         ground: connection.ground,
         waypoint: savedEdge?.waypoint,
         points,
@@ -795,6 +803,8 @@ export const kindLabels: Record<ComponentKind, string> = {
   gfm: 'GFM',
   gfl: 'GFL',
   generator: 'Generator',
+  sgen: 'Static generator',
+  storage: 'Storage',
   load: 'Load',
   motor: 'Motor',
   capacitor: 'Capacitor',

@@ -82,7 +82,7 @@ export function loadSystemDescriptor(systemName: string): void {
 }
 
 export function runAnalysis(
-  analysis: 'simulation' | 'smallSignal' | 'interaction',
+  analysis: 'compile' | 'powerFlow' | 'simulation' | 'smallSignal' | 'interaction',
   systemName: string,
 ): void {
   vscode?.postMessage({ type: 'runAnalysis', analysis, systemName });
@@ -101,7 +101,7 @@ export function runRMS(systemName: string, options: RMSRunOptions): void {
   vscode?.postMessage({ type: 'runRMS', systemName, ...options });
 }
 
-/** Stop the running EMT or RMS simulation; the samples finished so far are kept. */
+/** Stop the running task; finished samples and finished compile steps are kept. */
 export function stopSimulation(): void {
   vscode?.postMessage({ type: 'stopSimulation' });
 }
@@ -151,9 +151,10 @@ export function saveLayout(layout: SnapshotLayout): void {
 
 /**
  * Why the host sent a snapshot: 'load' after a model (re)load, 'analysis'
- * after an analysis finished, 'request' in reply to requestSystemSnapshot.
+ * after an analysis finished, 'request' in reply to requestSystemSnapshot, 'edit'
+ * while a netlist or a parameter is edited.
  */
-export type SnapshotReason = 'load' | 'analysis' | 'request';
+export type SnapshotReason = 'load' | 'analysis' | 'request' | 'edit';
 
 /** Stored results the host did not send because the remote connection may be slow. */
 export interface WithheldSignals {
@@ -239,6 +240,8 @@ export interface BackendInfo {
   selectedSystem: string;
   backendRunning: boolean;
   running: boolean;
+  /** The selected system has a compiled model in the backend. */
+  compiled?: boolean;
   /** Folder scanned for user @system classes, if any. */
   userWorkspace?: string;
   /** User files that failed to load in the last scan. */
@@ -254,7 +257,24 @@ export interface BackendStatus {
   /** On the final status of a run: which action finished, and its error if it failed. */
   finishedAction?: string;
   error?: string;
+  compiled?: boolean;
   selectedSystem?: string;
+}
+
+/** Sent when a netlist was drawn without the backend. */
+export interface ModelState {
+  compiled: boolean;
+  selectedSystem: string;
+}
+
+export function onModelState(listener: (state: ModelState) => void): () => void {
+  const handler = (event: MessageEvent) => {
+    if (event.data?.type === 'modelState') {
+      listener(event.data as ModelState);
+    }
+  };
+  window.addEventListener('message', handler);
+  return () => window.removeEventListener('message', handler);
 }
 
 export function onBackendInfo(listener: (info: BackendInfo) => void): () => void {

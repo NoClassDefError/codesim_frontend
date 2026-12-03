@@ -6,6 +6,7 @@ import * as vscode from 'vscode';
 import { LineReader } from './lineReader';
 import { compactChunk } from './compactChunk';
 import { netlistCompletionProvider, netlistLanguageId, netlistTemplate } from './netlist';
+import { readDevices, readNetlist, type NetlistDevice, type NetlistTopology } from './netlistTopology';
 import { isNetworkRemote, SignalTransfer } from './signalTransfer';
 
 const extensionNamespace = 'codesim-frontend';
@@ -15,8 +16,15 @@ const selectBackendCommandId = `${extensionNamespace}.selectBackendDirectory`;
 const selectUserWorkspaceCommandId = `${extensionNamespace}.selectUserWorkspace`;
 const newNetlistCommandId = `${extensionNamespace}.newNetlist`;
 const userWorkspaceSetting = 'userWorkspace';
-/** When true, always run the codesimpy package installed in the selected interpreter. */
+/** Package of the selected interpreter to run; empty uses a source checkout. */
+const installedBackendSetting = 'installedBackend';
+/** Deprecated: true means installedBackend = codesimpy. */
 const useInstalledBackendSetting = 'useInstalledBackend';
+/** Wait this long after the last keystroke before a .cir file is drawn again. */
+const netlistRenderDelay_ms = 150;
+/** At most one progress line per running simulation in this time. */
+const progressInterval_ms = 2000;
+const netlistLayoutsKey = 'netlistLayouts';
 /** Wait this long after the last .py or .cir change before rescanning the user workspace. */
 const workspaceRescanDelay_ms = 500;
 const viewerViewId = `${extensionNamespace}.viewer`;
@@ -24,10 +32,10 @@ const backendStatusColorId = 'codesim.backendRunningForeground';
 const defaultSystem = 'SMIB__GFM_A_C_LC';
 const pythonExtensionId = 'ms-python.python';
 
-type AnalysisKind = 'simulation' | 'smallSignal' | 'interaction' | 'rms';
+type AnalysisKind = 'compile' | 'powerFlow' | 'simulation' | 'smallSignal' | 'interaction' | 'rms';
 // 'viewer' is the topology sidebar, 'signals' the results panel.
 type WebviewRole = 'viewer' | 'signals';
-type SnapshotReason = 'load' | 'analysis' | 'request';
+type SnapshotReason = 'load' | 'analysis' | 'request' | 'edit';
 
 // Results the topology viewer never reads. Simulation traces alone can be
 // hundreds of MB of JSON for large systems, so they are not sent to it.
@@ -99,6 +107,57 @@ interface Backend {
 	cwd: string;
 	module: string;
 	pythonPath?: string;
+}
+
+type PackageName = 'codesimpy' | 'peslite' | 'pandapower';
+
+interface PackageBackend {
+	label: string;
+	/** Module started with `python -m`; pandapower's is bundled in python/. */
+	module: string;
+	/** File the package must contain to serve the viewer. */
+	entry: string;
+	install: string;
+}
+
+/** Backends that run a Python package of the selected interpreter. */
+const packageBackends: Record<PackageName, PackageBackend> = {
+	codesimpy: {
+		label: 'codesim',
+		module: 'codesimpy.api.cli',
+		entry: 'api/cli.py',
+		install: 'python -m pip install git+https://github.com/NoClassDefError/codesimpy.git',
+	},
+	peslite: {
+		label: 'peslite',
+		module: 'peslite.gui',
+		entry: 'gui/service.py',
+		install: 'python -m pip install --upgrade peslite',
+	},
+	pandapower: {
+		label: 'pandapower',
+		module: 'codesim_pandapower',
+		entry: '__init__.py',
+		install: 'python -m pip install pandapower',
+	},
+};
+const packageNames = Object.keys(packageBackends) as PackageName[];
+
+interface InstalledPackage {
+	directory: string;
+	version: string;
+	/** The package contains its entry file. */
+	usable: boolean;
+}
+
+type InstalledPackages = Partial<Record<PackageName, InstalledPackage>>;
+
+/** Why `name` cannot run in `executable`, and how to install it. */
+function packageProblem(name: PackageName, executable: string, found: InstalledPackage | undefined): string {
+	const { entry, install } = packageBackends[name];
+	return found
+		? `${name} ${found.version} in ${executable} has no viewer backend (${name}/${entry}). Install a version that does, or select a source folder on your own.`
+		: `${name} is not installed in ${executable}. Install it with "${install}" or select another interpreter.`;
 }
 
 function isDirectory(candidate: string): boolean {
@@ -232,6 +291,27 @@ class CodeSimHost {
 	private backendProcess: ChildProcessWithoutNullStreams | undefined;
 	private backendStart: Promise<void> | undefined;
 	private readonly backendLines = new LineReader();
+	private readonly backendErrorLines = new LineReader();
+	/** The .cir file drawn (or of the drawn system) and the files it includes. */
+	private netlistFile: string | undefined;
+	private netlistFiles = new Set<string>();
+	private netlistTimer: ReturnType<typeof setTimeout> | undefined;
+	/** The .cir file that changed while a task was running. */
+	private pendingNetlist: string | undefined;
+	private pendingRescan = false;
+	private netlistIssues = '';
+	private netlistDevices: Map<string, NetlistDevice> | undefined;
+	/** .cir files of the systems the backend lists. */
+	private systemFiles = new Map<string, string>();
+	/** Last snapshot from the backend, and the netlist contents it belongs to. */
+	private backendSnapshot: Record<string, unknown> | undefined;
+	private backendNetlist: { structure: string; values: string } | undefined;
+	/** System whose signals and RMS result this host holds for `omittedFields`. */
+	private heldSystem: string | undefined;
+	private compiled = false;
+	private streamTotal = 0;
+	private streamStarted_ms = 0;
+	private streamLogged_ms = 0;
 	private backendMessageQueue: Promise<void> = Promise.resolve();
 	private nextRequestId = 1;
 	private activeAction: string | undefined;
@@ -271,6 +351,32 @@ class CodeSimHost {
 			this.backendStatus,
 			{ dispose: () => { void this.stopBackend(); } },
 			{ dispose: () => this.disposeWorkspaceWatcher() },
+			{ dispose: () => clearTimeout(this.netlistTimer) },
+			// .cir files are drawn while they are edited, without the backend.
+			vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
+				if (document.uri.scheme === 'file' && contentChanges.length) {
+					const file = document.uri.fsPath;
+					if (path.extname(file).toLowerCase() === '.cir' && !this.netlistFiles.has(file)) {
+						this.scheduleNetlist(file);
+					} else if (this.netlistFile && this.netlistFiles.has(file)) {
+						this.scheduleNetlist(this.netlistFile);
+					}
+				}
+			}),
+			vscode.workspace.onDidSaveTextDocument((document) => {
+				if (document.uri.fsPath.endsWith('.py')) {
+					this.netlistDevices = undefined;
+				}
+			}),
+			vscode.window.onDidChangeActiveTextEditor((editor) => {
+				const file = editor?.document.uri.scheme === 'file' ? editor.document.uri.fsPath : '';
+				// Looking at another netlist does not discard the results on display; editing it does.
+				const signals = (this.currentSnapshot as Record<string, unknown> | undefined)?.signals;
+				if (path.extname(file).toLowerCase() === '.cir' && file !== this.netlistFile
+					&& !(Array.isArray(signals) && signals.length)) {
+					this.scheduleNetlist(file);
+				}
+			}),
 			vscode.workspace.onDidChangeWorkspaceFolders(() => { void this.refreshUserWorkspace(); }),
 			vscode.workspace.onDidGrantWorkspaceTrust(() => { void this.refreshUserWorkspace(); }),
 			vscode.workspace.onDidChangeConfiguration((event) => {
@@ -279,11 +385,168 @@ class CodeSimHost {
 				} else if (
 					event.affectsConfiguration(`${extensionNamespace}.backendPath`)
 					|| event.affectsConfiguration(`${extensionNamespace}.${useInstalledBackendSetting}`)
+					|| event.affectsConfiguration(`${extensionNamespace}.${installedBackendSetting}`)
 				) {
 					void this.sendBackendInfo();
 				}
 			}),
 		);
+	}
+
+	/** Draw `file` soon; while a task runs, after it. */
+	private scheduleNetlist(file: string): void {
+		clearTimeout(this.netlistTimer);
+		this.netlistTimer = setTimeout(() => {
+			if (this.activeAction) {
+				this.pendingNetlist = file;
+			} else {
+				void this.renderNetlist(file, 'edit');
+			}
+		}, netlistRenderDelay_ms);
+	}
+
+	/** Read a netlist from the editors (unsaved text included) or from disk. */
+	private async readNetlistFile(
+		file: string, name: string, overrides: Record<string, unknown>,
+	): Promise<NetlistTopology | undefined> {
+		if (!this.netlistDevices) {
+			const python = await vscode.workspace.findFiles('**/*.py', '**/{node_modules,.venv,venv,site-packages}/**', 2000);
+			this.netlistDevices = readDevices(python.map(({ fsPath }) => {
+				try {
+					return fs.readFileSync(fsPath, 'utf8');
+				} catch {
+					return '';
+				}
+			}));
+		}
+		const read = (target: string): string | undefined => {
+			const open = vscode.workspace.textDocuments.find(({ uri }) => uri.scheme === 'file' && uri.fsPath === target);
+			if (open) {
+				return open.getText();
+			}
+			try {
+				return fs.readFileSync(target, 'utf8');
+			} catch {
+				return undefined;
+			}
+		};
+		const source = read(file);
+		return source === undefined
+			? undefined
+			: readNetlist(file, source, read, { devices: this.netlistDevices, overrides, name });
+	}
+
+	/**
+	 * What of a netlist decides the equations (`structure`) and the solution (`values`). The
+	 * backend substitutes new values into a compiled model; a new structure is compiled again.
+	 */
+	private netlistKeys(snapshot: Record<string, unknown>): { structure: string; values: string } {
+		const components = snapshot.components as Array<Record<string, unknown>>;
+		const connections = snapshot.connections as Array<Record<string, unknown>>;
+		const structure = JSON.stringify([
+			components.map((item) => [item.id, item.className]),
+			connections.map((item) => [item.id, item.source, item.target,
+				(item.parameters as Array<{ value: unknown }>).map(({ value }) => value === 0)]),
+		]);
+		const system = snapshot.system as Record<string, unknown>;
+		return {
+			structure,
+			values: structure + JSON.stringify([
+				system.parameters, components.map((item) => item.parameters), connections.map((item) => item.parameters),
+			]),
+		};
+	}
+
+	/** Draw a .cir file without the backend. Results of the same system stay on display. */
+	private async renderNetlist(file: string, reason: 'load' | 'edit'): Promise<void> {
+		const started_ms = Date.now();
+		const listed = [...this.systemFiles].find(([, systemFile]) => path.resolve(systemFile) === path.resolve(file))?.[0];
+		const name = listed ?? path.basename(file, path.extname(file));
+		const sameSystem = name === this.selectedSystem;
+		const topology = await this.readNetlistFile(file, name, sameSystem ? this.parameterOverrides : {});
+		if (!topology || this.activeAction) {
+			this.pendingNetlist = this.activeAction ? file : undefined;
+			return;
+		}
+		const switched = file !== this.netlistFile;
+		this.netlistFile = file;
+		this.netlistFiles = new Set(topology.files);
+		const issues = JSON.stringify([file, topology.issues]);
+		if (issues !== this.netlistIssues) {
+			this.netlistIssues = issues;
+			for (const item of topology.issues) {
+				this.log('netlist', `${item.file}:${item.line} ${item.message}`);
+			}
+			if (!topology.issues.length) {
+				this.log('netlist', `${path.basename(file)}: no issues`);
+			}
+		}
+		if (switched || reason === 'load') {
+			this.log('netlist', `drew ${file} without the backend (${formatDuration(started_ms)}): ` +
+				`${(topology.snapshot.components as unknown[]).length} component(s), ` +
+				`${(topology.snapshot.connections as unknown[]).length} connection(s)`);
+		}
+		if (!sameSystem) {
+			// The backend can only run systems it lists.
+			if (listed || !this.backendProcess) {
+				this.selectedSystem = name;
+				this.parameterOverrides = {};
+			}
+		}
+		const id = (topology.snapshot.system as Record<string, unknown>).id;
+		const current = this.isSystemSnapshot(this.currentSnapshot)
+			? this.currentSnapshot as Record<string, unknown> : undefined;
+		const sameResults = current !== undefined && (current.system as Record<string, unknown>).id === id;
+		const keys = this.netlistKeys(topology.snapshot);
+		const backend = this.backendSnapshot && (this.backendSnapshot.system as Record<string, unknown>).id === id
+			? this.backendSnapshot : undefined;
+		let snapshot: Record<string, unknown>;
+		if (backend && sameResults && keys.values === this.backendNetlist?.values) {
+			// Back to what the backend solved: its power flow is valid again.
+			snapshot = { ...backend, signals: current.signals, rmsSimulation: current.rmsSimulation };
+		} else {
+			snapshot = { ...topology.snapshot };
+			if (sameResults) {
+				for (const field of [...viewerOmittedSnapshotFields, 'measurements', 'layout']) {
+					snapshot[field] = current[field];
+				}
+				// The backend also knows the default parameters and the class of a device.
+				const known = new Map((backend?.components as Array<Record<string, unknown>> | undefined ?? [])
+					.map((item) => [item.id, item]));
+				snapshot.components = (topology.snapshot.components as Array<Record<string, unknown>>).map((item) => {
+					const previous = known.get(item.id);
+					if (!previous || previous.kind === 'bus') {
+						return item;
+					}
+					const given = new Map((item.parameters as Array<Record<string, unknown>>)
+						.map((parameter) => [String(parameter.id).toLowerCase(), parameter.value]));
+					return {
+						...item, className: previous.className, classSource: previous.classSource,
+						parameters: (previous.parameters as Array<Record<string, unknown>>).map((parameter) => {
+							const value = given.get(String(parameter.id).toLowerCase());
+							return typeof value === 'number' ? { ...parameter, value } : parameter;
+						}),
+					};
+				});
+			}
+		}
+		const layouts = this.context.workspaceState.get<Record<string, unknown>>(netlistLayoutsKey, {});
+		snapshot.layout = layouts[file] ?? snapshot.layout;
+		if (!sameResults) {
+			this.heldSystem = undefined;
+			this.currentSnapshotUri = undefined;
+		}
+		this.compiled = this.compiled && sameResults && keys.structure === this.backendNetlist?.structure;
+		this.currentSnapshot = snapshot;
+		for (const [webview, role] of this.webviews) {
+			// The Signals panel only needs to know when its results are gone.
+			if (role === 'viewer' || !sameResults) {
+				await this.postSnapshot(snapshot, reason, webview);
+			}
+		}
+		await this.postToWebviews({
+			type: 'modelState', compiled: this.compiled, selectedSystem: this.selectedSystem,
+		});
 	}
 
 	/**
@@ -393,8 +656,12 @@ class CodeSimHost {
 			this.log('workspace', `${detail}`);
 			this.appliedWorkspace = undefined;
 			this.workspaceErrors = 0;
+			this.systemFiles = new Map();
 			return;
 		}
+		this.systemFiles = new Map(scan.systems
+			.filter((entry) => entry.file && path.extname(entry.file).toLowerCase() === '.cir')
+			.map((entry) => [entry.id, entry.file as string]));
 		this.appliedWorkspace = scan.workspace ?? undefined;
 		this.workspaceErrors = scan.errors.length;
 		const userSystems = scan.systems.filter((entry) => entry.source === 'workspace');
@@ -435,7 +702,10 @@ class CodeSimHost {
 			return;
 		}
 		const watcher = vscode.workspace.createFileSystemWatcher(
-			new vscode.RelativePattern(vscode.Uri.file(workspace), '**/*.{py,cir}'),
+			new vscode.RelativePattern(
+				vscode.Uri.file(workspace),
+				this.runningBackendDirectory === 'pandapower' ? '**/*.{py,json}' : '**/*.{py,cir}',
+			),
 		);
 		const schedule = () => {
 			if (this.workspaceRescanTimer) {
@@ -445,6 +715,8 @@ class CodeSimHost {
 				this.workspaceRescanTimer = undefined;
 				if (this.backendProcess && !this.activeAction) {
 					void this.refreshUserWorkspace();
+				} else {
+					this.pendingRescan = Boolean(this.backendProcess);
 				}
 			}, workspaceRescanDelay_ms);
 		};
@@ -491,55 +763,56 @@ class CodeSimHost {
 		};
 	}
 
-	/**
-	 * Choose the backend: the codesimpy package pip-installed in the selected
-	 * interpreter, a source checkout folder, or automatic detection.
-	 */
+	/** The package backend chosen in the settings, if any. */
+	private selectedPackage(): PackageName | undefined {
+		const configuration = vscode.workspace.getConfiguration(
+			extensionNamespace, vscode.workspace.workspaceFolders?.[0]?.uri,
+		);
+		const selected = configuration.get<string>(installedBackendSetting, '');
+		return packageNames.find((name) => name === selected)
+			?? (configuration.get<boolean>(useInstalledBackendSetting, false) ? 'codesimpy' : undefined);
+	}
+
+	/** Choose the backend: a folder, or a package installed in the selected interpreter. */
 	async selectBackendDirectory(): Promise<void> {
 		const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
 		const configuration = vscode.workspace.getConfiguration(extensionNamespace, workspaceUri);
 		const configured = configuration.get<string>('backendPath', '').trim();
-		const useInstalled = configuration.get<boolean>(useInstalledBackendSetting, false);
-		type BackendChoice = vscode.QuickPickItem & { choice: 'installed' | 'directory' | 'auto' };
+		const current = this.selectedPackage();
+		type BackendChoice = vscode.QuickPickItem & { choice: 'directory' | PackageName };
 		let executable: string | undefined;
-		let installed: string | undefined;
+		let installed: InstalledPackages = {};
 		// Probing the interpreter takes a moment; the quick pick shows a busy state meanwhile.
 		const items = (async (): Promise<BackendChoice[]> => {
 			try {
 				executable = await this.pythonExecutable();
-				installed = await this.findInstalledBackend(executable, this.existingWorkingDirectory());
+				installed = await this.findInstalledPackages(executable, this.existingWorkingDirectory());
 			} catch (error) {
 				this.log('backend', error instanceof Error ? error.message : String(error));
 			}
 			return [
 				{
-					choice: 'installed',
-					label: '$(package) Installed package (pip)',
-					description: useInstalled ? 'current' : undefined,
-					// The origin is <site-packages>/codesimpy/api/cli.py.
-					detail: installed
-						? path.dirname(path.dirname(installed))
-						: executable
-							? `codesimpy is not installed in ${executable}`
-							: 'No Python interpreter selected',
-				},
-				{
 					choice: 'directory',
-					label: '$(folder) Source checkout…',
-					description: !useInstalled && configured ? 'current' : undefined,
-					detail: configured || 'Choose a codesimpy checkout folder',
+					label: '$(folder) Select on your own…',
+					description: !current && configured ? 'current' : undefined,
+					detail: configured || 'Choose a codesim or PESLite source folder',
 				},
-				{
-					choice: 'auto',
-					label: '$(search) Automatic',
-					description: !useInstalled && !configured ? 'current' : undefined,
-					detail: 'A codesimpy checkout in the open workspace, else the installed package',
-				},
+				...packageNames.map((name): BackendChoice => {
+					const found = installed[name];
+					return {
+						choice: name,
+						label: `$(package) ${packageBackends[name].label}`,
+						description: [found?.version, current === name ? 'current' : ''].filter(Boolean).join(' · '),
+						detail: !executable
+							? 'No Python interpreter selected'
+							: found?.usable ? found.directory : packageProblem(name, executable, found),
+					};
+				}),
 			];
 		})();
 		const picked = await vscode.window.showQuickPick(items, {
 			title: 'Select the CodeSim backend',
-			placeHolder: 'Which codesimpy should the backend run?',
+			placeHolder: 'A source folder, or a package installed (pip) in the selected interpreter',
 		});
 		if (!picked) {
 			return;
@@ -547,25 +820,7 @@ class CodeSimHost {
 		// Without an open workspace there is no workspace settings file to write to.
 		const target = workspaceUri ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
 		let summary: string;
-		if (picked.choice === 'installed') {
-			if (!installed) {
-				const selectInterpreter = 'Select Interpreter';
-				const choice = await vscode.window.showWarningMessage(
-					executable
-						? `codesimpy is not installed in ${executable}. Install it with ` +
-							'"python -m pip install git+https://github.com/NoClassDefError/codesimpy.git" ' +
-							'or select another interpreter.'
-						: 'Select a Python interpreter first.',
-					selectInterpreter,
-				);
-				if (choice === selectInterpreter) {
-					await vscode.commands.executeCommand('python.setInterpreter');
-				}
-				return;
-			}
-			await configuration.update(useInstalledBackendSetting, true, target);
-			summary = `installed codesimpy (${path.dirname(path.dirname(installed))})`;
-		} else if (picked.choice === 'directory') {
+		if (picked.choice === 'directory') {
 			const selected = await vscode.window.showOpenDialog({
 				canSelectFiles: false,
 				canSelectFolders: true,
@@ -589,12 +844,29 @@ class CodeSimHost {
 				return;
 			}
 			await configuration.update('backendPath', backend, target);
-			await configuration.update(useInstalledBackendSetting, false, target);
+			await configuration.update(installedBackendSetting, '', target);
 			summary = backend;
 		} else {
-			await configuration.update('backendPath', '', target);
+			const found = installed[picked.choice];
+			if (!executable || !found?.usable) {
+				const selectInterpreter = 'Select Interpreter';
+				const choice = await vscode.window.showWarningMessage(
+					executable
+						? packageProblem(picked.choice, executable, found)
+						: 'Select a Python interpreter first.',
+					selectInterpreter,
+				);
+				if (choice === selectInterpreter) {
+					await vscode.commands.executeCommand('python.setInterpreter');
+				}
+				return;
+			}
+			await configuration.update(installedBackendSetting, picked.choice, target);
+			summary = `installed ${picked.choice} (${found.directory})`;
+		}
+		// The deprecated setting would select codesimpy again.
+		if (configuration.get<boolean>(useInstalledBackendSetting, false)) {
 			await configuration.update(useInstalledBackendSetting, false, target);
-			summary = 'automatic';
 		}
 		this.log('backend', `backend set to ${summary}`);
 		await this.sendBackendInfo();
@@ -630,10 +902,11 @@ class CodeSimHost {
 		if (this.backendProcess) {
 			return this.runningBackendDirectory;
 		}
-		const { backend, useInstalled } = this.findBackendCheckout();
-		if (useInstalled) {
-			return 'pip-installed codesimpy';
+		const selected = this.selectedPackage();
+		if (selected) {
+			return selected === 'pandapower' ? selected : `pip-installed ${selected}`;
 		}
+		const { backend } = this.findBackendCheckout();
 		return backend ? backendDisplayDirectory(backend) : undefined;
 	}
 
@@ -693,8 +966,9 @@ class CodeSimHost {
 			case 'stopSimulation':
 				// The backend cuts the run at the last finished sample and answers the
 				// running request normally, so runBackend completes as usual.
-				if (this.activeAction === 'simulation' || this.activeAction === 'rms') {
-					this.log('run', 'stop requested');
+				if (this.activeAction && this.activeAction !== 'descriptor') {
+					this.log('run', this.activeAction === 'compile'
+						? 'stop requested; compiling ends after the current step' : 'stop requested');
 					this.request('simulation.stop', {}).catch((error: unknown) => {
 						this.log('run', `stop failed: ${error instanceof Error ? error.message : String(error)}`);
 					});
@@ -747,6 +1021,7 @@ class CodeSimHost {
 			selectedSystem: this.selectedSystem,
 			backendRunning: Boolean(this.backendProcess),
 			running: Boolean(this.activeAction),
+			compiled: this.compiled,
 			userWorkspace: this.backendProcess ? this.appliedWorkspace : this.userWorkspace(),
 			workspaceErrors: this.backendProcess ? this.workspaceErrors : 0,
 			backendDirectory: this.backendDirectory(),
@@ -775,6 +1050,14 @@ class CodeSimHost {
 		const selected = await this.validateSystemName(systemName);
 		if (selected) {
 			this.parameterOverrides = {};
+			this.compiled = false;
+			const file = this.systemFiles.get(selected);
+			if (file && fs.existsSync(file)) {
+				await this.renderNetlist(file, 'load');
+				return;
+			}
+			this.netlistFile = undefined;
+			this.netlistFiles = new Set();
 			await this.runBackend('descriptor', selected);
 		}
 	}
@@ -784,8 +1067,26 @@ class CodeSimHost {
 			this.parameterOverrides[name] = value;
 			this.log(
 				'parameters',
-				`${name} = ${brief(value)} (${Object.keys(this.parameterOverrides).length} override(s) pending)`,
+				`${name} = ${brief(value)} (${Object.keys(this.parameterOverrides).length} override(s) pending); `
+				+ 'substituted at the next run, the compiled model is kept',
 			);
+			if (this.netlistFile) {
+				this.scheduleNetlist(this.netlistFile);
+			} else if (this.isSystemSnapshot(this.currentSnapshot)) {
+				// The power flow on display was solved with the previous value.
+				const snapshot = this.currentSnapshot as Record<string, unknown>;
+				const system = snapshot.system as Record<string, unknown>;
+				const parameters = Array.isArray(system.parameters) ? system.parameters as Array<Record<string, unknown>> : [];
+				this.currentSnapshot = {
+					...snapshot, powerFlow: { available: false },
+					system: { ...system, parameters: parameters.map((item) => (item.id === name ? { ...item, value } : item)) },
+				};
+				for (const [webview, role] of this.webviews) {
+					if (role === 'viewer') {
+						void this.postSnapshot(this.currentSnapshot, 'edit', webview);
+					}
+				}
+			}
 		}
 	}
 
@@ -838,15 +1139,21 @@ class CodeSimHost {
 	}
 
 	/**
-	 * Locate the backend: a source checkout (configured path or workspace folder)
-	 * wins, so local edits are used; otherwise fall back to a `codesimpy` package
-	 * installed into the selected interpreter (e.g. `pip install codesimpy`).
+	 * Locate the backend: the package chosen in the settings. Without one, a source
+	 * checkout (configured path or workspace folder) wins, so local edits are used;
+	 * otherwise fall back to the installed `codesimpy`.
 	 */
 	private async resolveBackend(executable: string): Promise<Backend> {
-		const { backend, candidates, configuredPaths, useInstalled } = this.findBackendCheckout();
-		if (useInstalled) {
-			this.log('backend', `${extensionNamespace}.${useInstalledBackendSetting} is on; skipping source checkouts`);
+		const selected = this.selectedPackage();
+		if (selected) {
+			const cwd = this.existingWorkingDirectory();
+			const found = (await this.findInstalledPackages(executable, cwd))[selected];
+			if (!found?.usable) {
+				throw new Error(packageProblem(selected, executable, found));
+			}
+			return this.packageBackend(selected, found, cwd);
 		}
+		const { backend, candidates, configuredPaths } = this.findBackendCheckout();
 		if (backend) {
 			this.log('backend', `using source checkout: ${backend.cwd}`);
 			this.runningBackendDirectory = backendDisplayDirectory(backend);
@@ -856,12 +1163,9 @@ class CodeSimHost {
 		// Run outside any checkout so the import resolves to site-packages, and in
 		// the user workspace so relative output paths land there.
 		const cwd = this.existingWorkingDirectory();
-		const installed = await this.findInstalledBackend(executable, cwd);
-		if (installed) {
-			this.log('backend', `using installed codesimpy: ${installed}`);
-			// The origin is <site-packages>/codesimpy/api/cli.py.
-			this.runningBackendDirectory = path.dirname(path.dirname(installed));
-			return { cwd, module: 'codesimpy.api.cli' };
+		const installed = (await this.findInstalledPackages(executable, cwd)).codesimpy;
+		if (installed?.usable) {
+			return this.packageBackend('codesimpy', installed, cwd);
 		}
 		this.log('backend', `checked: ${candidates.join(' | ') || '(no folders)'}`);
 		this.log('backend', `codesimpy.api.cli is not importable by ${executable}`);
@@ -873,7 +1177,16 @@ class CodeSimHost {
 		);
 	}
 
-	/** Ask the interpreter where `codesimpy.api.cli` would be imported from. */
+	private packageBackend(name: PackageName, found: InstalledPackage, cwd: string): Backend {
+		this.log('backend', `using installed ${name} ${found.version}: ${found.directory}`);
+		this.runningBackendDirectory = name === 'pandapower' ? name : found.directory;
+		return {
+			cwd,
+			module: packageBackends[name].module,
+			pythonPath: name === 'pandapower' ? path.join(this.context.extensionPath, 'python') : undefined,
+		};
+	}
+
 	/**
 	 * A working directory that exists. Node reports a missing `cwd` as
 	 * "spawn <python> ENOENT", which looks like a missing interpreter, so a stale
@@ -897,14 +1210,30 @@ class CodeSimHost {
 		return cwd;
 	}
 
-	private findInstalledBackend(executable: string, cwd: string): Promise<string | undefined> {
+	/** Ask the interpreter which backend packages it has, without importing them. */
+	private findInstalledPackages(executable: string, cwd: string): Promise<InstalledPackages> {
+		const entries = Object.fromEntries(packageNames.map((name) => [name, packageBackends[name].entry]));
 		const probe =
-			'import importlib.util\n' +
-			'spec = importlib.util.find_spec("codesimpy.api.cli")\n' +
-			'print(spec.origin if spec and spec.origin else "")\n';
+			'import importlib.metadata, importlib.util, json, os, sys\n' +
+			'found = {}\n' +
+			'for name, entry in json.loads(sys.argv[1]).items():\n' +
+			'    spec = importlib.util.find_spec(name)\n' +
+			'    if spec is None or not spec.submodule_search_locations:\n' +
+			'        continue\n' +
+			'    directory = list(spec.submodule_search_locations)[0]\n' +
+			'    usable = os.path.isfile(os.path.join(directory, entry))\n' +
+			// A plain folder of that name (no __init__.py) is not the package.
+			'    if spec.origin is None and not usable:\n' +
+			'        continue\n' +
+			'    try:\n' +
+			'        version = importlib.metadata.version(name)\n' +
+			'    except importlib.metadata.PackageNotFoundError:\n' +
+			'        version = ""\n' +
+			'    found[name] = {"directory": directory, "version": version, "usable": usable}\n' +
+			'print(json.dumps(found))\n';
 		return new Promise((resolve) => {
 			execFile(
-				executable, ['-c', probe],
+				executable, ['-c', probe, JSON.stringify(entries)],
 				{
 					cwd,
 					timeout: 30_000,
@@ -914,10 +1243,15 @@ class CodeSimHost {
 				(error, stdout, stderr) => {
 					if (error) {
 						this.log('backend', `probe failed (cwd ${cwd}): ${(stderr || error.message).trim()}`);
-						resolve(undefined);
+						resolve({});
 						return;
 					}
-					resolve(stdout.trim() || undefined);
+					try {
+						resolve(JSON.parse(stdout) as InstalledPackages);
+					} catch {
+						this.log('backend', `unexpected probe output: ${stdout.trim()}`);
+						resolve({});
+					}
 				},
 			);
 		});
@@ -927,16 +1261,9 @@ class CodeSimHost {
 		backend?: Backend;
 		candidates: string[];
 		configuredPaths: Set<string>;
-		useInstalled: boolean;
 	} {
 		const workspaceFolders = vscode.workspace.workspaceFolders ?? [];
 		const configuredPaths = new Set<string>();
-		const useInstalled = vscode.workspace
-			.getConfiguration(extensionNamespace, workspaceFolders[0]?.uri)
-			.get<boolean>(useInstalledBackendSetting, false);
-		if (useInstalled) {
-			return { candidates: [], configuredPaths, useInstalled };
-		}
 		for (const uri of [undefined, ...workspaceFolders.map(({ uri }) => uri)]) {
 			const configured = vscode.workspace
 				.getConfiguration(extensionNamespace, uri)
@@ -962,10 +1289,10 @@ class CodeSimHost {
 		for (const candidate of candidates) {
 			const backend = candidate ? detectBackend(candidate) : undefined;
 			if (backend) {
-				return { backend, candidates, configuredPaths, useInstalled };
+				return { backend, candidates, configuredPaths };
 			}
 		}
-		return { candidates, configuredPaths, useInstalled };
+		return { candidates, configuredPaths };
 	}
 
 	private async runBackend(
@@ -980,8 +1307,26 @@ class CodeSimHost {
 
 		let failure: string | undefined;
 		const started_ms = Date.now();
+		let rescan = false;
 		try {
 			this.activeAction = action;
+			// The backend reads files: save the netlist, then let it read the new text.
+			const netlist = this.systemFiles.get(systemName);
+			const netlistFiles = new Set(netlist ? [netlist, ...(netlist === this.netlistFile ? this.netlistFiles : [])] : []);
+			for (const document of vscode.workspace.textDocuments) {
+				if (document.isDirty && netlistFiles.has(document.uri.fsPath)) {
+					this.log('run', `saving ${document.uri.fsPath}`);
+					if (!await document.save()) {
+						throw new Error(`Cannot save ${document.uri.fsPath}.`);
+					}
+					rescan = true;
+				}
+			}
+			if (rescan || this.workspaceRescanTimer) {
+				clearTimeout(this.workspaceRescanTimer);
+				this.workspaceRescanTimer = undefined;
+				await this.applyUserWorkspace();
+			}
 			this.output.show(true);
 			this.output.appendLine('');
 			this.output.appendLine(`=== ${systemName} · ${action} · started ${new Date().toLocaleString()} ===`);
@@ -1000,28 +1345,51 @@ class CodeSimHost {
 				action,
 				selectedSystem: systemName,
 			});
-			const method = action === 'descriptor'
-				? 'model.load'
-				: action === 'simulation'
-					? 'simulation.start'
-					: action === 'smallSignal'
-						? 'smallSignal.run'
-						: action === 'interaction'
-							? 'interaction.run'
-							: 'rms.run';
-			const result = await this.request<Record<string, unknown>>(method, {
+			const method = {
+				descriptor: 'model.load', compile: 'model.compile', powerFlow: 'powerFlow.run',
+				simulation: 'simulation.start', smallSignal: 'smallSignal.run',
+				interaction: 'interaction.run', rms: 'rms.run',
+			}[action];
+			const params = {
 				systemName,
 				parameters: this.parameterOverrides,
 				options: {},
+				// The backend leaves out results it sent before; ask for them if they are not held here.
+				resend: this.heldSystem !== systemName,
 				...analysisParameters,
-			});
-			if (typeof result.snapshotFile === 'string') {
+			};
+			let result: Record<string, unknown>;
+			try {
+				result = await this.request<Record<string, unknown>>(method, params);
+			} catch (error) {
+				// A backend without separate stages (PESLite, an older codesimpy) builds everything on load.
+				if ((action !== 'compile' && action !== 'powerFlow') || !/unknown method/i.test(String(error))) {
+					throw error;
+				}
+				this.log('run', `the backend has no ${method}; using model.load`);
+				result = { compiled: true, ...await this.request<Record<string, unknown>>('model.load', params) };
+			}
+			if (typeof result.compiled === 'boolean') {
+				this.compiled = result.compiled;
+			}
+			if (result.stopped === true) {
+				this.output.appendLine(`=== stopped after ${formatDuration(started_ms)} ===`);
+				return;
+			}
+			if (typeof result.snapshotFile === 'string' && result.snapshotFile) {
 				this.currentSnapshotUri = vscode.Uri.file(result.snapshotFile);
 				this.log('run', `snapshot file: ${result.snapshotFile}`);
 			}
 			const reason: SnapshotReason = action === 'descriptor' ? 'load' : 'analysis';
 			if (!(await this.acceptSnapshot(result.descriptor, reason))) {
 				throw new Error('Python returned an invalid System descriptor.');
+			}
+			this.heldSystem = systemName;
+			if (netlist) {
+				const topology = await this.readNetlistFile(netlist, systemName, this.parameterOverrides);
+				this.backendNetlist = topology ? this.netlistKeys(topology.snapshot) : undefined;
+				this.netlistFile = netlist;
+				this.netlistFiles = new Set(topology?.files ?? [netlist]);
 			}
 			this.logSnapshotSummary(this.currentSnapshot);
 			this.output.appendLine(`=== completed in ${formatDuration(started_ms)} ===`);
@@ -1037,8 +1405,18 @@ class CodeSimHost {
 				running: false,
 				finishedAction: action,
 				error: failure,
+				compiled: this.compiled,
 				selectedSystem: this.selectedSystem,
 			});
+			if (this.pendingNetlist) {
+				const file = this.pendingNetlist;
+				this.pendingNetlist = undefined;
+				this.scheduleNetlist(file);
+			}
+			if (this.pendingRescan) {
+				this.pendingRescan = false;
+				void this.refreshUserWorkspace();
+			}
 		}
 	}
 
@@ -1082,6 +1460,8 @@ class CodeSimHost {
 	}
 
 	private async launchBackend(): Promise<void> {
+		// Startup messages and failures appear here; the focus stays where it is.
+		this.output.show(true);
 		const executable = await this.pythonExecutable();
 		this.log('backend', `Python executable: ${executable}`);
 		const backend = await this.resolveBackend(executable);
@@ -1114,7 +1494,12 @@ class CodeSimHost {
 			process.stdout.setEncoding('utf8');
 			process.stderr.setEncoding('utf8');
 			process.stdout.on('data', (chunk: string) => this.readBackendOutput(chunk));
-			process.stderr.on('data', (chunk: string) => this.output.append(chunk));
+			this.backendErrorLines.reset();
+			process.stderr.on('data', (chunk: string) => {
+				for (const line of this.backendErrorLines.push(chunk)) {
+					this.output.appendLine(`[${timestamp()}] ${line.trimEnd()}`);
+				}
+			});
 			process.once('spawn', () => {
 				this.log('backend', `started (pid ${process.pid})`);
 				this.setBackendStatus(true);
@@ -1139,6 +1524,8 @@ class CodeSimHost {
 				}
 				this.backendStart = undefined;
 				this.activeAction = undefined;
+				this.compiled = false;
+				this.heldSystem = undefined;
 				this.setBackendStatus(false);
 				const error = new Error(`CodeSim Python backend exited with code ${code}.`);
 				for (const pending of this.pendingRequests.values()) {
@@ -1235,8 +1622,14 @@ class CodeSimHost {
 			// The RMS+Δ correction finishes after the response of its RMS run; it is only
 			// taken over while no other task runs (a new run ends it in the backend).
 			if (message.type === 'rms.corrected') {
-				if (!this.activeAction && await this.acceptSnapshot(message.descriptor, 'analysis')) {
+				const corrected = (message.descriptor as Record<string, unknown> | undefined)?.system as Record<string, unknown> | undefined;
+				const shown = (this.currentSnapshot as Record<string, unknown> | undefined)?.system as Record<string, unknown> | undefined;
+				if (!this.activeAction && corrected?.id === shown?.id
+					&& await this.acceptSnapshot(message.descriptor, 'analysis')) {
 					this.logSnapshotSummary(this.currentSnapshot);
+					if (this.netlistFile) {
+						this.scheduleNetlist(this.netlistFile); // it may have been edited meanwhile
+					}
 				}
 				return;
 			}
@@ -1397,7 +1790,13 @@ class CodeSimHost {
 					'The backend response does not contain system, components, connections, and signals.',
 				);
 			}
+			const layout = this.netlistFile
+				? this.context.workspaceState.get<Record<string, unknown>>(netlistLayoutsKey, {})[this.netlistFile] : undefined;
+			if (layout) {
+				(snapshot as Record<string, unknown>).layout = layout;
+			}
 			this.currentSnapshot = snapshot;
+			this.backendSnapshot = { ...snapshot as Record<string, unknown> };
 			await this.postSnapshot(snapshot, reason, undefined, signalsRetained);
 			return true;
 		} catch (error) {
@@ -1419,11 +1818,20 @@ class CodeSimHost {
 				(max, signal) => Math.max(max, Array.isArray(signal.time) ? signal.time.length : 0),
 				0,
 			);
+			if (Date.now() - this.streamLogged_ms >= progressInterval_ms) {
+				this.streamLogged_ms = Date.now();
+				const times = signals.find((signal) => Array.isArray(signal.time) && signal.time.length)?.time as number[] | undefined;
+				const share = this.streamTotal ? `${Math.round(100 * this.streamSamples / this.streamTotal)} % · ` : '';
+				this.log('progress', `${share}t = ${times?.at(-1)?.toPrecision(5) ?? '?'} s · ` +
+					`${this.streamSamples}${this.streamTotal ? ` of ${this.streamTotal}` : ''} samples · ${formatDuration(this.streamStarted_ms)}`);
+			}
 			return;
 		}
 		if (type.endsWith('.started')) {
 			this.streamChunks = 0;
 			this.streamSamples = 0;
+			this.streamTotal = typeof message.sampleCount === 'number' ? message.sampleCount : 0;
+			this.streamStarted_ms = this.streamLogged_ms = Date.now();
 		}
 		const extra = Object.entries(message)
 			.filter(([key]) => key !== 'type' && key !== 'signals' && key !== 'descriptor')
@@ -1466,6 +1874,17 @@ class CodeSimHost {
 	private async saveLayout(layout: unknown): Promise<void> {
 		if (!layout || typeof layout !== 'object') {
 			void vscode.window.showErrorMessage('Unable to save the layout: invalid layout data.');
+			return;
+		}
+		if (this.netlistFile) {
+			// Kept by the extension, so that a netlist has its layout without the backend.
+			const layouts = this.context.workspaceState.get<Record<string, unknown>>(netlistLayoutsKey, {});
+			await this.context.workspaceState.update(netlistLayoutsKey, { ...layouts, [this.netlistFile]: layout });
+			if (this.isSystemSnapshot(this.currentSnapshot)) {
+				(this.currentSnapshot as Record<string, unknown>).layout = layout;
+			}
+			this.log('layout', `saved the topology layout of ${this.netlistFile} in this workspace`);
+			void vscode.window.showInformationMessage(`Saved the topology layout of ${path.basename(this.netlistFile)}.`);
 			return;
 		}
 		const snapshotUri = this.currentSnapshotUri;

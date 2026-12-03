@@ -1,11 +1,12 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useMemo, useRef, useState } from 'react';
+import { FormulaField, type FormulaFieldHandle } from './FormulaField';
+import { referenceNames, type CompiledFormula } from '../model/signalFormula';
 import { elementKey } from '../model/signalModel';
 import type {
   ComponentDescriptor,
   ConnectionDescriptor,
   CurveElement,
   SignalDescriptor,
-  SignalOperation,
 } from '../model/types';
 
 interface Props {
@@ -19,7 +20,7 @@ interface Props {
   assignedSignalIds: Set<string>;
   targetLabel: string;
   onSelect: (signal: SignalDescriptor) => void;
-  onCalculate: (leftId: string, rightId: string, operation: SignalOperation) => void;
+  onCalculate: (formula: CompiledFormula) => void;
 }
 
 interface SignalGroup {
@@ -44,22 +45,12 @@ export const SignalSidebar = memo(function SignalSidebar({
   onSelect,
   onCalculate,
 }: Props) {
-  const [selectedLeftId, setSelectedLeftId] = useState('');
-  const [selectedRightId, setSelectedRightId] = useState('');
+  const formulaRef = useRef<FormulaFieldHandle>(null);
+  const [editingFormula, setEditingFormula] = useState(false);
+  const names = useMemo(() => referenceNames(signals), [signals]);
   const [query, setQuery] = useState('');
   // Groups the user opened or closed; the others follow the defaults below.
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
-  const [operation, setOperation] = useState<SignalOperation>('magnitude');
-  const signalIds = useMemo(() => new Set(signals.map((signal) => signal.id)), [signals]);
-  const leftId = signalIds.has(selectedLeftId)
-    ? selectedLeftId
-    : signals[0]?.id ?? '';
-  const rightId = signalIds.has(selectedRightId)
-    ? selectedRightId
-    : signals[1]?.id ?? signals[0]?.id ?? '';
-  const formula = operation === 'magnitude'
-    ? '√(A² + B²)'
-    : operation === 'power' ? 'A × B' : 'A − B';
   const groups = useMemo(() => {
     const componentNames = new Map(components.map((item) => [item.id, item.name]));
     const connectionNames = new Map(connections.map((item) => [item.id, item.name]));
@@ -100,56 +91,25 @@ export const SignalSidebar = memo(function SignalSidebar({
   const isOpen = (group: SignalGroup) => (
     toggled[group.id] ?? (openByDefault || focusedKeys.has(group.id))
   );
-  const signalOptions = useMemo(() => signals.map((signal) => (
-    <option key={signal.id} value={signal.id}>
-      {signal.label}{signal.unit ? ` [${signal.unit}]` : ''}
-    </option>
-  )), [signals]);
-
   return (
     <aside className="panel signal-panel">
       <div className="signal-panel-heading">
         <div className="panel-title">Signals</div>
         <span>{signals.length}</span>
       </div>
-      <div className="signal-target">Add to: <strong>{targetLabel}</strong></div>
-      <section className="signal-calculator">
-        <div className="signal-calculator-heading">
-          <strong>Calculated signal</strong>
-          <code>{formula}</code>
-        </div>
-        <label>
-          <span>A</span>
-          <select value={leftId} onChange={(event) => setSelectedLeftId(event.target.value)}>
-            {signalOptions}
-          </select>
-        </label>
-        <label>
-          <span>f</span>
-          <select
-            value={operation}
-            onChange={(event) => setOperation(event.target.value as SignalOperation)}
-          >
-            <option value="magnitude">Magnitude</option>
-            <option value="power">Power</option>
-            <option value="error">Error</option>
-          </select>
-        </label>
-        <label>
-          <span>B</span>
-          <select value={rightId} onChange={(event) => setSelectedRightId(event.target.value)}>
-            {signalOptions}
-          </select>
-        </label>
-        <button
-          type="button"
-          disabled={signals.length < 2}
-          onClick={() => onCalculate(leftId, rightId, operation)}
-          title={`Create ${formula} and add it to ${targetLabel}`}
-        >
-          Create &amp; add
-        </button>
-      </section>
+      <div className="signal-target">
+        {editingFormula
+          ? <strong>Click signals to put them in the formula</strong>
+          : <>Add to: <strong>{targetLabel}</strong></>}
+      </div>
+      <FormulaField
+        ref={formulaRef}
+        signals={signals}
+        names={names}
+        targetLabel={targetLabel}
+        onEditingChange={setEditingFormula}
+        onCreate={onCalculate}
+      />
       {groups.length === 0 && <div className="empty-note">No simulation signals loaded.</div>}
       {groups.length > 0 && (
         <input
@@ -183,8 +143,22 @@ export const SignalSidebar = memo(function SignalSidebar({
               type="button"
               key={signal.id}
               className={signal.id === selectedSignalId ? 'signal-item active' : 'signal-item'}
-              onClick={() => onSelect(signal)}
-              title={`Add ${signal.label} to ${targetLabel}`}
+              onMouseDown={(event) => {
+                // Keep the caret in the formula.
+                if (editingFormula) {
+                  event.preventDefault();
+                }
+              }}
+              onClick={() => {
+                if (editingFormula) {
+                  formulaRef.current?.insertSignal(signal);
+                } else {
+                  onSelect(signal);
+                }
+              }}
+              title={editingFormula
+                ? `Insert ${signal.label} in the formula`
+                : `Add ${signal.label} to ${targetLabel}`}
             >
               <span>{signal.label}</span>
               <small>{assignedSignalIds.has(signal.id) ? '✓' : '+'} {signal.unit}</small>

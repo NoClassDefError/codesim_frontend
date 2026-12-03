@@ -64,6 +64,7 @@ export function TopologyView({
 
   return (
     <ReactFlow<SystemFlowNode, SystemFlowEdge>
+      proOptions={{ hideAttribution: true }}
       nodes={nodes}
       edges={edges}
       nodeTypes={nodeTypes}
@@ -90,7 +91,7 @@ export function TopologyView({
       edgesReconnectable={false}
       deleteKeyCode={null}
       fitView
-      minZoom={0.25}
+      minZoom={0.05}
       maxZoom={2}
     >
       <Background gap={24} size={1} />

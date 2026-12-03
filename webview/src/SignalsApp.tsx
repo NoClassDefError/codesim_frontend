@@ -173,6 +173,7 @@ export function SignalsApp() {
     <main className="app-shell signals-shell">
       <Toolbar
         systemName={snapshot.system.name}
+        capabilities={snapshot.capabilities}
         view="signals"
         rmsResult={snapshot.rmsSimulation?.available && !snapshot.rmsSimulation.streaming
           ? snapshot.rmsSimulation

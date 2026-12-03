@@ -11,3 +11,4 @@ webview/**
 **/*.ts
 **/.vscode-test.*
 *.log
+**/__pycache__/**
