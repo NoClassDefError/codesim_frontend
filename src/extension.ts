@@ -1730,13 +1730,15 @@ class CodeSimHost {
 	 *
 	 * With `signalsRetained`, the Signals panel already holds these signals
 	 * (streamed as chunks, or unchanged since the last snapshot), so they are
-	 * left out rather than sent across again.
+	 * left out rather than sent across again; `rmsSignalsRetained` likewise for
+	 * the RMS waveforms.
 	 */
 	private async postSnapshot(
 		snapshot: unknown,
 		reason: SnapshotReason,
 		only?: vscode.Webview,
 		signalsRetained = false,
+		rmsSignalsRetained = false,
 	): Promise<void> {
 		let viewerMessage: unknown;
 		await Promise.all(Array.from(this.webviews)
@@ -1753,13 +1755,18 @@ class CodeSimHost {
 				// Over a remote connection the panel asks before large stored results are sent.
 				const prepared = this.signalTransfer.prepare(
 					snapshot as Record<string, unknown>, reason,
-					isNetworkRemote(vscode.env.remoteName), signalsRetained,
+					isNetworkRemote(vscode.env.remoteName), signalsRetained, rmsSignalsRetained,
 				);
+				let sent = signalsRetained ? { ...prepared.snapshot, signals: [] } : prepared.snapshot;
+				if (rmsSignalsRetained && sent.rmsSimulation) {
+					sent = { ...sent, rmsSimulation: { ...sent.rmsSimulation as Record<string, unknown>, signals: [] } };
+				}
 				return webview.postMessage({
 					type: 'systemSnapshot',
 					reason,
-					snapshot: signalsRetained ? { ...prepared.snapshot, signals: [] } : prepared.snapshot,
+					snapshot: sent,
 					signalsRetained,
+					rmsSignalsRetained,
 					signalsWithheld: prepared.withheld,
 				});
 			}));
@@ -1784,12 +1791,27 @@ class CodeSimHost {
 			// Signals panel) already holds them; the panel keeps its copy.
 			const signalsRetained = omits(unwrapped, 'signals')
 				&& this.isSystemSnapshot(this.currentSnapshot);
+			// The same for the RMS waveforms (streamed as rms.chunk), kept in the RMS result.
+			const rmsSignalsRetained = omits(unwrapped, 'rmsSignals')
+				&& this.isSystemSnapshot(this.currentSnapshot);
 			const snapshot = this.restoreOmittedFields(unwrapped);
 			if (!this.isSystemSnapshot(snapshot)) {
 				throw new Error(
 					'The backend response does not contain system, components, connections, and signals.',
 				);
 			}
+			// The backend sends the RMS waveforms apart from the RMS result (`rmsSignals`).
+			const record = snapshot as Record<string, unknown>;
+			const rms = record.rmsSimulation as Record<string, unknown> | undefined;
+			if (rms?.available) {
+				const previous = (this.currentSnapshot as Record<string, unknown> | undefined)
+					?.rmsSimulation as Record<string, unknown> | undefined;
+				record.rmsSimulation = {
+					...rms,
+					signals: (rmsSignalsRetained ? previous?.signals : record.rmsSignals) ?? [],
+				};
+			}
+			delete record.rmsSignals;
 			const layout = this.netlistFile
 				? this.context.workspaceState.get<Record<string, unknown>>(netlistLayoutsKey, {})[this.netlistFile] : undefined;
 			if (layout) {
@@ -1797,7 +1819,7 @@ class CodeSimHost {
 			}
 			this.currentSnapshot = snapshot;
 			this.backendSnapshot = { ...snapshot as Record<string, unknown> };
-			await this.postSnapshot(snapshot, reason, undefined, signalsRetained);
+			await this.postSnapshot(snapshot, reason, undefined, signalsRetained, rmsSignalsRetained);
 			return true;
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);

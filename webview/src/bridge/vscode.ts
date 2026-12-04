@@ -166,6 +166,7 @@ export interface WithheldSignals {
 /**
  * `signalsRetained`: the host left the signals out because this panel already
  * holds them (streamed as chunks or unchanged); keep the current ones.
+ * `rmsSignalsRetained`: the same for the waveforms of the RMS result.
  */
 export function onSystemSnapshot(
   listener: (
@@ -173,6 +174,7 @@ export function onSystemSnapshot(
     reason: SnapshotReason,
     signalsRetained: boolean,
     withheld: WithheldSignals | undefined,
+    rmsSignalsRetained: boolean,
   ) => void,
 ): () => void {
   const handler = (event: MessageEvent) => {
@@ -182,6 +184,7 @@ export function onSystemSnapshot(
         (event.data.reason as SnapshotReason | undefined) ?? 'load',
         event.data.signalsRetained === true,
         event.data.signalsWithheld as WithheldSignals | undefined,
+        event.data.rmsSignalsRetained === true,
       );
     }
   };

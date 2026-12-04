@@ -100,11 +100,17 @@ export function SignalsApp() {
       }
     };
 
-    const unsubscribeSnapshot = onSystemSnapshot((next, _reason, signalsRetained, nextWithheld) => {
+    const unsubscribeSnapshot = onSystemSnapshot((received, _reason, signalsRetained, nextWithheld, rmsSignalsRetained) => {
       cancelFlush();
       setWithheld(nextWithheld);
       setLoadingSignals(false);
-      rmsBuffer.reset(next.rmsSimulation?.streaming ? next.rmsSimulation.signals : []);
+      let next = received;
+      if (rmsSignalsRetained && next.rmsSimulation) {
+        // The host left the RMS waveforms out: this panel already has them (streamed chunks).
+        next = { ...next, rmsSimulation: { ...next.rmsSimulation, signals: rmsBuffer.current() } };
+      } else {
+        rmsBuffer.reset(next.rmsSimulation?.streaming ? next.rmsSimulation.signals : []);
+      }
       if (signalsRetained) {
         // The host left the signals out: this panel already has them (streamed
         // chunks, or the previous snapshot), so keep the buffered ones.

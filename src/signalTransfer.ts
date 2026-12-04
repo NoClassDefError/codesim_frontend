@@ -59,11 +59,12 @@ export class SignalTransfer {
 		reason: 'load' | 'analysis' | 'request' | 'edit',
 		network: boolean,
 		signalsRetained = false,
+		rmsSignalsRetained = false,
 	): { snapshot: Record<string, unknown>; withheld?: WithheldSignals } {
 		const signals = signalArray(snapshot.signals);
 		const rms = rmsSignals(snapshot);
 		// Retained signals are not sent in this message anyway, so they are not asked about anew.
-		const candidates = (signalsRetained ? [rms] : [signals, rms])
+		const candidates = [signalsRetained ? [] : signals, rmsSignalsRetained ? [] : rms]
 			.filter((list) => list.length > 0 && !this.approved.has(list));
 		const bytes = candidates.reduce((sum, list) => sum + estimateBytes(list), 0);
 		if (network && reason !== 'analysis' && bytes >= askThreshold_bytes) {
